@@ -13,14 +13,14 @@ extern "C" {
 
 /* ITU-T Self-Synchronizing Polynomial Scrambler */
 typedef enum {
-    SCRAMBLER_V22BIS = 0,          /* 1 + x^-14 + x^-17 (with 64-zero guard) */
+    SCRAMBLER_V22BIS = 0,          /* 1 + x^-14 + x^-17 (with 64-consecutive-1s guard per V.22bis 3.3) */
     SCRAMBLER_V32_GPC,             /* 1 + x^-18 + x^-23 (Call mode) */
     SCRAMBLER_V32_GPA              /* 1 + x^-5  + x^-23 (Answer mode) */
 } modem_scrambler_type_t;
 
 typedef struct {
     uint32_t                shift_reg;
-    uint8_t                 zero_run_count;
+    uint8_t                 ones_run_count;
     modem_scrambler_type_t  type;
 } modem_scrambler_t;
 
@@ -31,12 +31,13 @@ typedef struct {
     int16_t     gain_q15;          /* 0..32767 linear amplitude */
 } modem_dds_t;
 
-/* 2nd-Order IIR Biquad Filter (Direct Form I in Q14 fixed-point) */
+/* 2nd-Order IIR Biquad Filter (Direct Form I in Q14 fixed-point with 1st-order error feedback) */
 typedef struct {
     int32_t b0, b1, b2;
     int32_t a1, a2;
     int32_t x1, x2;
     int32_t y1, y2;
+    int32_t err;
 } modem_biquad_t;
 
 /* Live 300-baud FSK Byte Serializer (1 start + 8 data + 1 stop bit) */

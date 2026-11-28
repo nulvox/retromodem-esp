@@ -6,13 +6,12 @@
 static void compute_max_burst(modem_pacer_t *pacer)
 {
     /*
-     * Allow a small natural burst window (~25 ms worth of bits, minimum 1 byte = 10 bits)
-     * so 1 kHz RTOS task wakes never starve high baud rates while keeping 300 baud smooth
-     * (at 300 bps, 25 ms = 7.5 bits -> capped to 10 bits = 1 byte at a time!).
+     * Allow a small natural burst window (~25 ms worth of bits, minimum 2 bytes = 20 bits
+     * so sub-byte fractional credit above 1 byte is never clipped between 1 kHz RTOS ticks).
      */
     uint64_t burst_bits = ((uint64_t)pacer->dce_bps * 25ULL) / 1000ULL;
-    if (burst_bits < PACER_BITS_PER_BYTE) {
-        burst_bits = PACER_BITS_PER_BYTE;
+    if (burst_bits < (2ULL * PACER_BITS_PER_BYTE)) {
+        burst_bits = 2ULL * PACER_BITS_PER_BYTE;
     }
     pacer->max_burst_fp = burst_bits * PACER_FP_SCALE;
 }

@@ -25,8 +25,55 @@ static const uint16_t k_v34_comb_freqs_hz[21] = {
     2850, 3000, 3150, 3300, 3450, 3600, 3750
 };
 
-/* 16-QAM Constellation points (Q14 normalized) */
-static const int16_t k_qam16_levels[4] = { -18000, -6000, 6000, 18000 };
+/*
+ * ITU-T V.22bis Table 1 / V.32 16-QAM Constellation (scaled to Q14: 1 unit = 6000)
+ * Organized by quadrant (0..3) x intra-quadrant position (0..3)
+ */
+static const int16_t k_v22bis_constellation_i[16] = {
+     6000,  18000,   6000,  18000,   /* Quadrant 0 (00) */
+    -6000,  -6000, -18000, -18000,   /* Quadrant 1 (01) */
+    -6000, -18000,  -6000, -18000,   /* Quadrant 2 (10) */
+     6000,   6000,  18000,  18000    /* Quadrant 3 (11) */
+};
+
+static const int16_t k_v22bis_constellation_q[16] = {
+     6000,   6000,  18000,  18000,   /* Quadrant 0 (00) */
+     6000,  18000,   6000,  18000,   /* Quadrant 1 (01) */
+    -6000,  -6000, -18000, -18000,   /* Quadrant 2 (10) */
+    -6000, -18000,  -6000, -18000    /* Quadrant 3 (11) */
+};
+
+/* ITU-T V.22bis Table 1 Differential Quadrant Phase Change: 00->+90(1), 01->0(0), 10->+180(2), 11->+270(3) */
+static const uint8_t k_v22bis_phase_steps[4] = { 1, 0, 2, 3 };
+
+/*
+ * ITU-T Recommendation V.8 Section 7.2 Call Menu (CM) / Joint Menu (JM) Octets:
+ *   Octet 0: 0xE0 (CM/JM Sync Octet)
+ *   Octet 1: 0xC1 (Call Function = V-series modem data [6 << 5] | Tag 0x01)
+ *   Octet 2: 0x65 (Modulation 0  = V.34 duplex [0x40] | V.90 [0x20] | Tag 0x05)
+ *   Octet 3: 0x13 (Modulation 1  = Extension [0x10] | V.22bis [0x02] | V.32bis [0x01])
+ *   Octet 4: 0x2A (Protocols     = V.42 LAPM [1 << 5] | Tag 0x0A)
+ * Preceded by 10 preamble ONEs (total 60 bits per frame: 10 preamble + 5 x 10-bit 8N1 octets).
+ */
+static const uint8_t k_v8_cm_jm_octets[5] = { 0xE0, 0xC1, 0x65, 0x13, 0x2A };
+
+static uint8_t v8_get_cm_jm_bit(uint32_t bit_index)
+{
+    uint32_t pos = bit_index % 60u;
+    if (pos < 10u) {
+        return 1u; /* 10-bit ONE preamble */
+    }
+    uint32_t octet_idx = (pos - 10u) / 10u;
+    uint32_t bit_in_frame = (pos - 10u) % 10u;
+    if (bit_in_frame == 0u) {
+        return 0u; /* Start bit (0) */
+    }
+    if (bit_in_frame == 9u) {
+        return 1u; /* Stop bit (1) */
+    }
+    uint8_t octet = k_v8_cm_jm_octets[octet_idx];
+    return (uint8_t)((octet >> (bit_in_frame - 1u)) & 1u);
+}
 
 uint32_t modem_dds_freq_to_inc(float freq_hz)
 {
@@ -71,7 +118,7 @@ int16_t modem_dds_step(modem_dds_t *dds)
 void modem_scrambler_init(modem_scrambler_t *scr, modem_scrambler_type_t type, uint32_t seed)
 {
     scr->shift_reg = (seed != 0) ? seed : 0x5A5A55AAu;
-    scr->zero_run_count = 0;
+    scr->ones_run_count = 0;
     scr->type = type;
 }
 
@@ -83,12 +130,12 @@ uint8_t modem_scrambler_next_bit(modem_scrambler_t *scr, uint8_t in_bit)
 
     switch (scr->type) {
     case SCRAMBLER_V22BIS:
-        /* G(x) = 1 + x^-14 + x^-17 with 64-consecutive-0 guard */
+        /* ITU-T V.22bis Section 3.3: G(x) = 1 + x^-14 + x^-17 with 64-consecutive-1s guard */
         tap_a = (uint8_t)((scr->shift_reg >> 13) & 1u);
         tap_b = (uint8_t)((scr->shift_reg >> 16) & 1u);
-        if (scr->zero_run_count >= 64) {
+        if (scr->ones_run_count >= 64) {
             b ^= 1u;
-            scr->zero_run_count = 0;
+            scr->ones_run_count = 0;
         }
         break;
     case SCRAMBLER_V32_GPC:
@@ -106,10 +153,10 @@ uint8_t modem_scrambler_next_bit(modem_scrambler_t *scr, uint8_t in_bit)
 
     uint8_t out_bit = (uint8_t)((b ^ tap_a ^ tap_b) & 1u);
     scr->shift_reg = (scr->shift_reg << 1) | out_bit;
-    if (out_bit == 0) {
-        scr->zero_run_count++;
+    if (out_bit == 1) {
+        scr->ones_run_count++;
     } else {
-        scr->zero_run_count = 0;
+        scr->ones_run_count = 0;
     }
     return out_bit;
 }
@@ -117,22 +164,24 @@ uint8_t modem_scrambler_next_bit(modem_scrambler_t *scr, uint8_t in_bit)
 static void biquad_init_pstn(modem_biquad_t *hp, modem_biquad_t *lp)
 {
     /*
-     * 24 kHz sample rate PSTN Line Filter (300 Hz High-Pass + 3400 Hz Low-Pass)
-     * Coefficients scaled in Q14 (16384 = 1.0)
+     * 24 kHz sample rate 2nd-Order Butterworth PSTN Line Filter:
+     *   - High-Pass: fc = 300.0 Hz (-3.01 dB @ 300 Hz)
+     *   - Low-Pass:  fc = 3400.0 Hz (-3.01 dB @ 3400 Hz)
+     * Exact bilinear-transform coefficients scaled in Q14 (16384 = 1.0)
      */
     memset(hp, 0, sizeof(*hp));
-    hp->b0 =  15491;
-    hp->b1 = -30982;
-    hp->b2 =  15491;
-    hp->a1 = -30885;
-    hp->a2 =  14697;
+    hp->b0 =  15499;
+    hp->b1 = -30998;
+    hp->b2 =  15499;
+    hp->a1 = -30950;
+    hp->a2 =  14662;
 
     memset(lp, 0, sizeof(*lp));
-    lp->b0 =  2287;
-    lp->b1 =  4574;
-    lp->b2 =  2287;
-    lp->a1 = -13329;
-    lp->a2 =   6093;
+    lp->b0 =  1960;
+    lp->b1 =  3920;
+    lp->b2 =  1960;
+    lp->a1 = -13308;
+    lp->a2 =   4763;
 }
 
 static int16_t biquad_step(modem_biquad_t *bq, int16_t x)
@@ -141,8 +190,10 @@ static int16_t biquad_step(modem_biquad_t *bq, int16_t x)
                 + (int64_t)bq->b1 * bq->x1
                 + (int64_t)bq->b2 * bq->x2
                 - (int64_t)bq->a1 * bq->y1
-                - (int64_t)bq->a2 * bq->y2;
+                - (int64_t)bq->a2 * bq->y2
+                + (int64_t)bq->err;
     int32_t y = (int32_t)(acc >> 14);
+    bq->err = (int32_t)(acc - ((int64_t)y * 16384));
     if (y > 32767)  y = 32767;
     if (y < -32768) y = -32768;
 
@@ -363,7 +414,7 @@ void modem_dsp_apply_command(modem_dsp_t *dsp, const audio_cmd_t *cmd)
         uint32_t ms = (cmd->dtmf_ms >= 40) ? cmd->dtmf_ms : 70;
         dsp->dtmf_on_samples  = (MODEM_DSP_SAMPLE_RATE * ms) / 1000;
         dsp->dtmf_off_samples = (MODEM_DSP_SAMPLE_RATE * ms) / 1000;
-        strncpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
+        memcpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
         dsp->dial_digits[sizeof(dsp->dial_digits) - 1] = '\0';
         dsp->dial_digit_idx = 0;
         if (dsp->dial_digits[0] != '\0') {
@@ -376,7 +427,7 @@ void modem_dsp_apply_command(modem_dsp_t *dsp, const audio_cmd_t *cmd)
     }
 
     case AUDIO_CMD_DIAL_PULSE:
-        strncpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
+        memcpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
         dsp->dial_digits[sizeof(dsp->dial_digits) - 1] = '\0';
         dsp->dial_digit_idx = 0;
         if (dsp->dial_digits[0] != '\0') {
@@ -485,44 +536,53 @@ static int16_t synth_scrambled_qam(modem_dsp_t *dsp,
                                    float carrier_hz,
                                    uint32_t baud_rate,
                                    bool qam16_mode,
+                                   bool s1_unscrambled_0011,
+                                   bool reset_carrier,
                                    int16_t gain_q15)
 {
-    if (dsp->stage_sample == 0) {
+    if (reset_carrier) {
+        dsp->tx_carrier.phase = 0;
         dsp->tx_carrier.phase_inc = modem_dds_freq_to_inc(carrier_hz);
         dsp->symbol_rate = baud_rate;
-        dsp->symbol_accum = 0;
-        dsp->sym_i = 14000;
-        dsp->sym_q = 14000;
-        dsp->filt_i = 14000;
-        dsp->filt_q = 14000;
+        /* Pre-load symbol_accum so symbol 0 triggers on sample 0 with exact 40-sample period */
+        dsp->symbol_accum = MODEM_DSP_SAMPLE_RATE - baud_rate;
+        dsp->carrier_phase_idx = 0;
+        dsp->sym_i = 6000;
+        dsp->sym_q = 6000;
+        dsp->filt_i = 0;
+        dsp->filt_q = 0;
     }
 
     dsp->symbol_accum += dsp->symbol_rate;
     if (dsp->symbol_accum >= MODEM_DSP_SAMPLE_RATE) {
         dsp->symbol_accum -= MODEM_DSP_SAMPLE_RATE;
-        if (qam16_mode) {
+        uint8_t q_dibit;
+        uint8_t sub_idx = 0x01u; /* 1200 bps 4-DPSK outer constellation point */
+
+        if (s1_unscrambled_0011) {
+            /* ITU-T V.22bis S1: unscrambled alternating dibit 00 and 11 at 600 baud */
+            uint32_t sym_num = dsp->stage_sample / (MODEM_DSP_SAMPLE_RATE / baud_rate);
+            q_dibit = (sym_num & 1u) ? 3u : 0u;
+        } else {
+            /* First dibit selects differential quadrant rotation per ITU-T V.22bis Table 1 */
             uint8_t b0 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
             uint8_t b1 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
-            uint8_t b2 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
-            uint8_t b3 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
-            dsp->sym_i = k_qam16_levels[(b0 << 1) | b1];
-            dsp->sym_q = k_qam16_levels[(b2 << 1) | b3];
-        } else {
-            /* 4-phase DPSK / QPSK */
-            uint8_t dibit = (uint8_t)((modem_scrambler_next_bit(&dsp->tx_scrambler, 1) << 1) |
-                                       modem_scrambler_next_bit(&dsp->tx_scrambler, 1));
-            static const uint8_t gray_step[4] = { 0, 1, 3, 2 };
-            dsp->carrier_phase_idx = (uint8_t)((dsp->carrier_phase_idx + gray_step[dibit]) & 3u);
-            static const int16_t qpsk_i[4] = {  15000, -15000, -15000,  15000 };
-            static const int16_t qpsk_q[4] = {  15000,  15000, -15000, -15000 };
-            dsp->sym_i = qpsk_i[dsp->carrier_phase_idx];
-            dsp->sym_q = qpsk_q[dsp->carrier_phase_idx];
+            q_dibit = (uint8_t)((b0 << 1) | b1);
+            if (qam16_mode) {
+                uint8_t b2 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
+                uint8_t b3 = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
+                sub_idx = (uint8_t)((b2 << 1) | b3);
+            }
         }
+        dsp->carrier_phase_idx = (uint8_t)((dsp->carrier_phase_idx + k_v22bis_phase_steps[q_dibit]) & 3u);
+        uint8_t pt = (uint8_t)((dsp->carrier_phase_idx << 2) | sub_idx);
+        dsp->sym_i = k_v22bis_constellation_i[pt];
+        dsp->sym_q = k_v22bis_constellation_q[pt];
     }
 
-    /* Smooth baseband pulse-shaping lowpass filter */
-    dsp->filt_i += (int16_t)((dsp->sym_i - dsp->filt_i) >> 2);
-    dsp->filt_q += (int16_t)((dsp->sym_q - dsp->filt_q) >> 2);
+    /* Baseband pulse-shaping filter (tau = 8 samples @ 24 kHz -> ~300 Hz Nyquist roll-off) */
+    dsp->filt_i += (int16_t)((dsp->sym_i - dsp->filt_i) >> 3);
+    dsp->filt_q += (int16_t)((dsp->sym_q - dsp->filt_q) >> 3);
 
     int32_t cos_c = cosine_lut_q15(dsp->tx_carrier.phase);
     int32_t sin_c = sine_lut_q15(dsp->tx_carrier.phase);
@@ -613,14 +673,16 @@ static int16_t render_handshake_sample(modem_dsp_t *dsp)
 
     case MODEM_MOD_BELL212A:
     case MODEM_MOD_V22:
-    case MODEM_MOD_V22BIS:
+    case MODEM_MOD_V22BIS: {
         /*
          * ITU-T V.22bis / Bell 212A (1200 / 2400 bps):
          * Stage 0 (1.0s): Answer tone (2100 Hz for V.22bis, 2225 Hz for Bell 212A)
          * Stage 1 (75ms): Silence
-         * Stage 2 (250ms): S1 alternating 600-baud pattern on 1200/2400 Hz
-         * Stage 3 (800ms): Scrambled (1 + x^-14 + x^-17) 600-baud DPSK / 16-QAM training
+         * Stage 2 (100ms = 60 symbols): S1 unscrambled alternating dibit 00/11 at 600 baud
+         * Stage 3 (416.7ms = 250 symbols): Scrambled (1 + x^-14 + x^-17) binary 1s at 1200 bps (4-DPSK)
+         * Stage 4 (500ms = 300 symbols): Scrambled binary 1s at 2400 bps (16-QAM) or 1200 bps (4-DPSK)
          */
+        float v22_carrier_hz = dsp->answer_mode ? 2400.0f : 1200.0f;
         if (dsp->stage_idx == 0) {
             if (dsp->stage_sample == 0) {
                 float ans_hz = (dsp->modulation == MODEM_MOD_BELL212A) ? 2225.0f : 2100.0f;
@@ -642,44 +704,45 @@ static int16_t render_handshake_sample(modem_dsp_t *dsp)
                 return 0;
             }
         } else if (dsp->stage_idx == 2) {
-            /* S1 unscrambled alternating dibit 00 / 11 pattern at 600 baud (270 deg jumps) */
-            if (dsp->stage_sample == 0) {
-                dsp->tones[0].phase_inc = modem_dds_freq_to_inc(2400.0f);
-                dsp->tones[0].gain_q15  = 11000;
-                dsp->tones[1].phase_inc = modem_dds_freq_to_inc(1200.0f);
-                dsp->tones[1].gain_q15  = 8000;
-            }
-            if ((dsp->stage_sample % (sr / 600)) == 0) {
-                dsp->tones[0].phase += 0x80000000u;
-                dsp->tones[1].phase += 0x40000000u;
-            }
-            out = (int32_t)modem_dds_step(&dsp->tones[0]) + modem_dds_step(&dsp->tones[1]);
-            if (dsp->stage_sample >= (sr * 250 / 1000)) {
+            /* S1: 78 symbols (130 ms = 3120 samples) of unscrambled alternating dibit 00 and 11 */
+            out = synth_scrambled_qam(dsp, v22_carrier_hz, 600, false, true,
+                                      (dsp->stage_sample == 0), 15000);
+            if (dsp->stage_sample + 1 >= (sr * 130 / 1000)) {
                 dsp->stage_idx = 3;
                 dsp->stage_sample = 0;
                 return (int16_t)out;
             }
+        } else if (dsp->stage_idx == 3) {
+            /* 270 symbols (450 ms = 10800 samples) of scrambled binary 1s at 1200 bps (phase-continuous from S1) */
+            out = synth_scrambled_qam(dsp, v22_carrier_hz, 600, false, false, false, 15000);
+            if (dsp->stage_sample + 1 >= (sr * 450 / 1000)) {
+                dsp->stage_idx = 4;
+                dsp->stage_sample = 0;
+                return (int16_t)out;
+            }
         } else {
+            /* 300 symbols (500 ms = 12000 samples) of scrambled binary 1s at 2400 bps (16-QAM) or 1200 bps */
             bool is_qam16 = (dsp->modulation == MODEM_MOD_V22BIS);
-            out = synth_scrambled_qam(dsp, 2400.0f, 600, is_qam16, 15000);
-            if (dsp->stage_sample >= (sr * 800 / 1000)) {
+            out = synth_scrambled_qam(dsp, v22_carrier_hz, 600, is_qam16, false, false, 15000);
+            if (dsp->stage_sample + 1 >= (sr * 500 / 1000)) {
                 dsp->sequence_done = true;
             }
         }
         break;
+    }
 
     case MODEM_MOD_V32_4800:
     case MODEM_MOD_V32_9600:
     case MODEM_MOD_V32BIS_14400:
         /*
          * ITU-T V.32 / V.32bis (4800 - 14400 bps):
-         * Stage 0 (1.0s): 2100 Hz ANSam with 450 ms phase reversals
+         * Stage 0 (1.45s): 2100 Hz ANS_PR with three 450 ms phase reversals (450, 900, 1350 ms per G.165/V.25)
          * Stage 1 (0.7s): Alternating 600 Hz (Tone A) & 3000 Hz (Tone B) AA/BB echo training ("bong-bong")
          * Stage 2 (1.1s): 2400-baud scrambled Trellis QAM TRN & Rate R1/R2/R3/E on 1800 Hz carrier
          */
         if (dsp->stage_idx == 0) {
             out = synth_ansam_sample(dsp, false);
-            if (dsp->stage_sample >= sr) {
+            if (dsp->stage_sample >= (sr * 1450 / 1000)) {
                 dsp->stage_idx = 1;
                 dsp->stage_sample = 0;
                 return (int16_t)out;
@@ -707,7 +770,8 @@ static int16_t render_handshake_sample(modem_dsp_t *dsp)
                 return (int16_t)out;
             }
         } else {
-            out = synth_scrambled_qam(dsp, 1800.0f, 2400, true, 16000);
+            out = synth_scrambled_qam(dsp, 1800.0f, 2400, true, false,
+                                      (dsp->stage_sample == 0), 16000);
             if (dsp->stage_sample >= (sr * 1100 / 1000)) {
                 dsp->sequence_done = true;
             }
@@ -727,23 +791,34 @@ static int16_t render_handshake_sample(modem_dsp_t *dsp)
          * Stage 2 (0.55s): Phase 2 L1/L2 21-tone Line Probing Comb (150 Hz..3750 Hz @ 150 Hz spacing)
          * Stage 3 (1.1s): Phase 3 & 4 Equalizer Training (S, PP, TRN, MP) at 3200 baud on 1920 Hz carrier
          */
+        /*
+         * ITU-T V.34 / V.90 4-Phase Handshake:
+         * Stage 0 (2.1s): V.8 Phase 1:
+         *   - 0..1450 ms: 2100 Hz ANSam (20% 15 Hz AM + three 450 ms phase reversals at 450, 900, 1350 ms)
+         *   - 1450..2100 ms: V.8 CM (V.21 Ch1 980/1180 Hz) & JM (V.21 Ch2 1650/1850 Hz) 300-bps FSK frames
+         * Stage 1 (0.55s): Phase 2 INFO0 DPSK + Tone A (2400 Hz) / Tone B (1200 Hz) phase flips ("bong-bong")
+         * Stage 2 (0.55s): Phase 2 L1/L2 21-tone Line Probing Comb (150 Hz..3750 Hz @ 150 Hz spacing)
+         * Stage 3 (1.1s): Phase 3 & 4 Equalizer Training (S, PP, TRN, MP) at 3200 baud on 1920 Hz carrier
+         */
         if (dsp->stage_idx == 0) {
-            int32_t ansam = synth_ansam_sample(dsp, true);
-            /* Overlay V.8 CM/JM FSK warble starting after 250 ms */
-            int32_t v8_fsk = 0;
-            if (dsp->stage_sample >= (sr * 250 / 1000)) {
-                if ((dsp->stage_sample % (sr / 300)) == 0) {
-                    uint8_t cm_bit = modem_scrambler_next_bit(&dsp->tx_scrambler, 1);
-                    uint8_t jm_bit = modem_scrambler_next_bit(&dsp->rx_scrambler, 1);
+            uint32_t v8_fsk_start = (sr * 1450) / 1000;
+            if (dsp->stage_sample < v8_fsk_start) {
+                out = synth_ansam_sample(dsp, true);
+            } else {
+                uint32_t fsk_sample = dsp->stage_sample - v8_fsk_start;
+                if ((fsk_sample % (sr / 300)) == 0) {
+                    uint32_t bit_idx = fsk_sample / (sr / 300);
+                    uint8_t cm_bit = v8_get_cm_jm_bit(bit_idx);
+                    uint8_t jm_bit = v8_get_cm_jm_bit(bit_idx);
+                    /* ITU-T V.21 Table 1: Bit 1 (Mark) = 980/1650 Hz, Bit 0 (Space) = 1180/1850 Hz */
                     dsp->tones[1].phase_inc = modem_dds_freq_to_inc(cm_bit ? 980.0f : 1180.0f);
-                    dsp->tones[1].gain_q15  = 7000;
+                    dsp->tones[1].gain_q15  = 11000;
                     dsp->tones[2].phase_inc = modem_dds_freq_to_inc(jm_bit ? 1650.0f : 1850.0f);
-                    dsp->tones[2].gain_q15  = 8000;
+                    dsp->tones[2].gain_q15  = 11000;
                 }
-                v8_fsk = (int32_t)modem_dds_step(&dsp->tones[1]) + modem_dds_step(&dsp->tones[2]);
+                out = (int32_t)modem_dds_step(&dsp->tones[1]) + modem_dds_step(&dsp->tones[2]);
             }
-            out = (ansam * 3 / 4) + v8_fsk;
-            if (dsp->stage_sample >= (sr * 900 / 1000)) {
+            if (dsp->stage_sample >= (sr * 2100 / 1000)) {
                 dsp->stage_idx = 1;
                 dsp->stage_sample = 0;
                 return (int16_t)out;
@@ -793,7 +868,8 @@ static int16_t render_handshake_sample(modem_dsp_t *dsp)
             }
         } else {
             /* Phase 3 & 4 high-rate equalizer training (3200 baud QAM on 1920 Hz carrier) */
-            out = synth_scrambled_qam(dsp, 1920.0f, 3200, true, 16500);
+            out = synth_scrambled_qam(dsp, 1920.0f, 3200, true, false,
+                                      (dsp->stage_sample == 0), 16500);
             if (dsp->stage_sample >= (sr * 1100 / 1000)) {
                 dsp->sequence_done = true;
             }

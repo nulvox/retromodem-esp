@@ -10,7 +10,33 @@ CFLAGS   := -std=c11 -Wall -Wextra -Werror -O2 -Icomponents/modem_core/include
 CORE_SRC := $(wildcard components/modem_core/src/*.c)
 OUT_DIR  ?= $(CURDIR)/dist
 
-.PHONY: all test wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
+# Auto-detect SpanDSP (pkg-config, /usr/include/spandsp.h, or Nix store) for external reference tests
+SPANDSP_CFLAGS := $(shell \
+	if pkg-config --exists spandsp 2>/dev/null; then \
+		echo "-DHAVE_SPANDSP=1 $$(pkg-config --cflags spandsp)"; \
+	elif [ -f /usr/include/spandsp.h ]; then \
+		echo "-DHAVE_SPANDSP=1"; \
+	elif command -v nix >/dev/null 2>&1; then \
+		SDEV=$$(nix build nixpkgs\#spandsp.dev --no-link --print-out-paths 2>/dev/null || true); \
+		TDEV=$$(nix build nixpkgs\#libtiff.dev --no-link --print-out-paths 2>/dev/null || true); \
+		if [ -n "$$SDEV" ] && [ -n "$$TDEV" ]; then \
+			echo "-DHAVE_SPANDSP=1 -I$$SDEV/include -I$$TDEV/include"; \
+		fi; \
+	fi)
+
+SPANDSP_LIBS := $(shell \
+	if pkg-config --exists spandsp 2>/dev/null; then \
+		pkg-config --libs spandsp; \
+	elif [ -f /usr/include/spandsp.h ]; then \
+		echo "-lspandsp"; \
+	elif command -v nix >/dev/null 2>&1; then \
+		SLIB=$$(nix build nixpkgs\#spandsp --no-link --print-out-paths 2>/dev/null || true); \
+		if [ -n "$$SLIB" ]; then \
+			echo "-L$$SLIB/lib -Wl,-rpath,$$SLIB/lib -lspandsp"; \
+		fi; \
+	fi)
+
+.PHONY: all test test-sanitize coverage wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
 
 all: test
 
@@ -18,7 +44,15 @@ test: tests/test_modem_core
 	./tests/test_modem_core
 
 tests/test_modem_core: $(CORE_SRC) tests/test_modem_core.c
-	$(CC) $(CFLAGS) $(CORE_SRC) tests/test_modem_core.c -o $@
+	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) -lm -o $@
+
+test-sanitize: $(CORE_SRC) tests/test_modem_core.c
+	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) -g -fsanitize=address,undefined -fno-sanitize-recover=all $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) -lm -o tests/test_modem_core_san
+	./tests/test_modem_core_san
+	rm -f tests/test_modem_core_san
+
+coverage:
+	./scripts/check-coverage.sh
 
 tools/render_handshake_wav: $(CORE_SRC) tools/render_handshake_wav.c
 	$(CC) $(CFLAGS) $(CORE_SRC) tools/render_handshake_wav.c -o $@

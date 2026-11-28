@@ -28,13 +28,18 @@
             version = "0.1.0";
             src = ./.;
 
+            buildInputs = [
+              pkgs.spandsp
+              pkgs.libtiff
+            ];
+
             buildPhase = ''
               runHook preBuild
-              $CC -std=c11 -Wall -Wextra -Werror -O2 \
+              $CC -std=c11 -Wall -Wextra -Werror -O2 -DHAVE_SPANDSP=1 \
                 -Icomponents/modem_core/include \
                 components/modem_core/src/*.c \
                 tests/test_modem_core.c \
-                -o test_modem_core
+                -lspandsp -lm -o test_modem_core
 
               $CC -std=c11 -Wall -Wextra -Werror -O2 \
                 -Icomponents/modem_core/include \
@@ -80,7 +85,7 @@
                 -Icomponents/modem_core/include \
                 components/modem_core/src/*.c \
                 tests/test_modem_core.c \
-                -o /tmp/test_modem_core
+                -lm -o /tmp/test_modem_core
               /tmp/test_modem_core
 
               echo "==> Building ESP32-S3 firmware via Nix ESP-IDF..."
@@ -180,6 +185,9 @@
               pkgs.ninja
               pkgs.gcc
               pkgs.gnumake
+              pkgs.spandsp
+              pkgs.libtiff
+              pkgs.pkg-config
               pkgs.picocom
               pkgs.python3
             ];
@@ -200,6 +208,9 @@
             buildInputs = [
               pkgs.gcc
               pkgs.gnumake
+              pkgs.spandsp
+              pkgs.libtiff
+              pkgs.pkg-config
             ];
           };
         });
