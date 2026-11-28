@@ -38,8 +38,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run unit tests, ASan/UBSan checks & verify 24 kHz DSP WAV synthesis
+      - name: Run unit tests, ASan/UBSan checks, coverage gate (>=95%) & WAV synthesis
         run: |
           make test
           make test-sanitize
+          make coverage
           make wav

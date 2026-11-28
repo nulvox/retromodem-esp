@@ -541,6 +541,117 @@ static void test_05_handshake_state_machines_spectral_verification(void)
     modem_dsp_render(&dsp, stage3, 26401);
     REQUIRE(rms_level(stage3, 26401) > 1500.0);
     REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* --- 5e. Run Bell 103, V.21, Bell 212A (4-DPSK), V.22bis (16-QAM), and V.32bis to 100% completion --- */
+    static const modem_modulation_t all_mods[] = {
+        MODEM_MOD_BELL103,
+        MODEM_MOD_V21,
+        MODEM_MOD_BELL212A,
+        MODEM_MOD_V22BIS,
+        MODEM_MOD_V32BIS_14400
+    };
+    for (size_t m = 0; m < sizeof(all_mods) / sizeof(all_mods[0]); m++) {
+        modem_dsp_init(&dsp);
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.type = AUDIO_CMD_HANDSHAKE;
+        cmd.modulation = all_mods[m];
+        cmd.volume = 2;
+        cmd.speaker_mode = 1;
+        modem_dsp_apply_command(&dsp, &cmd);
+
+        size_t guard_samples = 0;
+        while (!modem_dsp_is_sequence_done(&dsp) && guard_samples < (MODEM_DSP_SAMPLE_RATE * 10)) {
+            modem_dsp_render(&dsp, pcm, 1200);
+            guard_samples += 1200;
+        }
+        REQUIRE(modem_dsp_is_sequence_done(&dsp));
+    }
+
+    /* --- 5f. Off-Hook Click, Ringback, Busy, Multi-Digit DTMF/Pulse, Comma Pause & Edge Guards --- */
+    REQUIRE(modem_dds_freq_to_inc(0.0f) == 0);
+    REQUIRE(modem_dds_freq_to_inc(-50.0f) == 0);
+    modem_dsp_apply_command(NULL, &cmd);
+    modem_dsp_apply_command(&dsp, NULL);
+    REQUIRE(modem_dsp_is_sequence_done(NULL) == true);
+    modem_dsp_render(NULL, pcm, 100);
+    modem_dsp_render(&dsp, NULL, 100);
+    modem_dsp_push_fsk_tx_byte(NULL, 'A');
+    modem_dsp_push_fsk_rx_byte(NULL, 'A');
+
+    /* Dial string to digits keypad mapping across all letter groups (A-Z, 0-9, *#,) & NULL guards */
+    char digits_out[32];
+    modem_dsp_dial_str_to_digits(NULL, digits_out, sizeof(digits_out));
+    REQUIRE(digits_out[0] == '\0');
+    modem_dsp_dial_str_to_digits("123", NULL, 0);
+    modem_dsp_dial_str_to_digits("ADGJMPTW*#,", digits_out, sizeof(digits_out));
+    REQUIRE(strcmp(digits_out, "23456789*#,") == 0);
+    modem_dsp_dial_str_to_digits("abcdefghijklmnopqrstuvwxyz", digits_out, sizeof(digits_out));
+    REQUIRE(strlen(digits_out) == 11);
+
+    /* AUDIO_CMD_SET_VOLUME, AUDIO_CMD_STOP, and unknown command type */
+    cmd.type = AUDIO_CMD_SET_VOLUME;
+    cmd.volume = 1;
+    modem_dsp_apply_command(&dsp, &cmd);
+    REQUIRE(dsp.volume == 1);
+
+    cmd.type = AUDIO_CMD_STOP;
+    modem_dsp_apply_command(&dsp, &cmd);
+    modem_dsp_render(&dsp, pcm, 240);
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    cmd.type = (audio_cmd_type_t)99;
+    modem_dsp_apply_command(&dsp, &cmd);
+    modem_dsp_render(&dsp, pcm, 240);
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* AUDIO_CMD_OFF_HOOK_CLICK to completion (25 ms = 600 samples) */
+    cmd.type = AUDIO_CMD_OFF_HOOK_CLICK;
+    modem_dsp_apply_command(&dsp, &cmd);
+    modem_dsp_render(&dsp, pcm, 800);
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* AUDIO_CMD_RINGBACK to completion (2.2s = 52800 samples) */
+    cmd.type = AUDIO_CMD_RINGBACK;
+    modem_dsp_apply_command(&dsp, &cmd);
+    for (int i = 0; i < 25; i++) {
+        modem_dsp_render(&dsp, pcm, 2400);
+    }
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* AUDIO_CMD_BUSY to completion (3.0s = 72000 samples) */
+    cmd.type = AUDIO_CMD_BUSY;
+    modem_dsp_apply_command(&dsp, &cmd);
+    for (int i = 0; i < 31; i++) {
+        modem_dsp_render(&dsp, pcm, 2400);
+    }
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* Empty & multi-digit DTMF with comma pause and unknown character ("1,?2") to completion */
+    cmd.type = AUDIO_CMD_DIAL_DTMF;
+    cmd.digits[0] = '\0';
+    modem_dsp_apply_command(&dsp, &cmd);
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    strcpy(cmd.digits, "1,?2");
+    cmd.dtmf_ms = 40;
+    modem_dsp_apply_command(&dsp, &cmd);
+    for (int i = 0; i < 30; i++) {
+        modem_dsp_render(&dsp, pcm, 2400);
+    }
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    /* Empty & multi-digit Pulse ("10?") to completion */
+    cmd.type = AUDIO_CMD_DIAL_PULSE;
+    cmd.digits[0] = '\0';
+    modem_dsp_apply_command(&dsp, &cmd);
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
+
+    strcpy(cmd.digits, "10?");
+    modem_dsp_apply_command(&dsp, &cmd);
+    for (int i = 0; i < 35; i++) {
+        modem_dsp_render(&dsp, pcm, 2400);
+    }
+    REQUIRE(modem_dsp_is_sequence_done(&dsp));
 }
 
 /* =========================================================================
@@ -623,6 +734,14 @@ static void test_06_live_300baud_fsk_mod_demod_loopback(void)
     modem_dsp_render(&dsp, byte_pcm, 800);
     REQUIRE(demodulate_bell103_orig_byte(byte_pcm) == 'Z');
     REQUIRE(dsp.fsk_tx.count == 0);
+
+    /* Also verify V.21 FSK carrier mode and RX FSK byte stream */
+    cmd.modulation = MODEM_MOD_V21;
+    modem_dsp_apply_command(&dsp, &cmd);
+    modem_dsp_push_fsk_tx_byte(&dsp, 0x55);
+    modem_dsp_push_fsk_rx_byte(&dsp, 0xAA);
+    modem_dsp_render(&dsp, byte_pcm, 800);
+    REQUIRE(dsp.fsk_tx.count == 0 && dsp.fsk_rx.count == 0);
 }
 
 /* =========================================================================
@@ -737,6 +856,41 @@ static void test_08_ties_escape_microsecond_boundaries(void)
     modem_escape_init(&esc, 0);
     REQUIRE(modem_escape_feed_byte(&esc, 128, 5 * T, 128, s12, fwd) == 1);
     REQUIRE(fwd[0] == 128);
+    REQUIRE(!modem_escape_check_timer(&esc, 6 * T, 128, s12, flush, &flush_len));
+
+    /* 8e. Null guards, non-monotonic clock, ARMED non-'+' abort, COUNTING aborts & POST_GUARD abort */
+    modem_escape_init(NULL, 0);
+    REQUIRE(modem_escape_feed_byte(NULL, '+', T, s2, s12, fwd) == 0);
+    REQUIRE(modem_escape_feed_byte(&esc, '+', T, s2, s12, NULL) == 0);
+    REQUIRE(!modem_escape_check_timer(NULL, T, s2, s12, flush, &flush_len));
+
+    /* Promote WAIT_PRE_GUARD -> ARMED via check_timer, then abort ARMED with non-'+' byte ('Q') */
+    modem_escape_init(&esc, 1000ULL);
+    REQUIRE(!modem_escape_check_timer(&esc, 500ULL, s2, s12, flush, &flush_len)); /* now_us < last_byte_time_us */
+    REQUIRE(modem_escape_feed_byte(&esc, 'A', 500ULL, s2, s12, fwd) == 1);        /* now_us < last_byte_time_us */
+    REQUIRE(!modem_escape_check_timer(&esc, 500ULL + T, s2, s12, flush, &flush_len));
+    REQUIRE(esc.state == ESCAPE_STATE_ARMED);
+    REQUIRE(modem_escape_feed_byte(&esc, 'Q', 500ULL + T + 10, s2, s12, fwd) == 1);
+    REQUIRE(fwd[0] == 'Q' && esc.state == ESCAPE_STATE_WAIT_PRE_GUARD);
+
+    /* Abort COUNTING with non-'+' byte ("+X" -> flushes "+X") */
+    uint64_t t_base = 10 * T;
+    REQUIRE(modem_escape_feed_byte(&esc, '+', t_base, s2, s12, fwd) == 0);
+    REQUIRE(modem_escape_feed_byte(&esc, 'X', t_base + 1000, s2, s12, fwd) == 2);
+    REQUIRE(fwd[0] == '+' && fwd[1] == 'X');
+
+    /* In COUNTING, wait >= T_guard and feed '+' directly (flushes old '+' and starts new COUNTING) */
+    t_base = 20 * T;
+    REQUIRE(modem_escape_feed_byte(&esc, '+', t_base, s2, s12, fwd) == 0);
+    REQUIRE(modem_escape_feed_byte(&esc, '+', t_base + T + 10, s2, s12, fwd) == 1);
+    REQUIRE(fwd[0] == '+' && esc.state == ESCAPE_STATE_COUNTING && esc.plus_count == 1);
+
+    /* Complete to POST_GUARD ("+++") and abort with 'Z' before post-guard expires -> flushes "+++Z" */
+    REQUIRE(modem_escape_feed_byte(&esc, '+', t_base + T + 20, s2, s12, fwd) == 0);
+    REQUIRE(modem_escape_feed_byte(&esc, '+', t_base + T + 30, s2, s12, fwd) == 0);
+    REQUIRE(esc.state == ESCAPE_STATE_POST_GUARD);
+    REQUIRE(modem_escape_feed_byte(&esc, 'Z', t_base + T + 40, s2, s12, fwd) == 4);
+    REQUIRE(memcmp(fwd, "+++Z", 4) == 0);
 }
 
 /* =========================================================================
@@ -817,10 +971,42 @@ static void test_09_telnet_split_packets_and_buffer_boundaries(void)
     REQUIRE(modem_telnet_format_serial_tx(&tn, tx_in, 2, net_out, 2) == 1);
     REQUIRE(net_out[0] == 'X');
 
-    /* 9c. Raw TCP mode (enabled = false) passes 0xFF and IAC untouched */
+    /* 9c. Raw TCP mode (enabled = false) passes 0xFF and IAC untouched in both directions */
     modem_telnet_init(&tn, false);
     REQUIRE(modem_telnet_format_serial_tx(&tn, tx_in, 2, net_out, sizeof(net_out)) == 2);
     REQUIRE(net_out[0] == 'X' && net_out[1] == 0xFF);
+    size_t raw_s_len = 0, raw_r_len = 0;
+    modem_telnet_process_net_rx(&tn, tx_in, 2, acc_serial, sizeof(acc_serial), &raw_s_len,
+                                acc_reply, sizeof(acc_reply), &raw_r_len);
+    REQUIRE(raw_s_len == 2 && acc_serial[0] == 'X' && acc_serial[1] == 0xFF && raw_r_len == 0);
+
+    /* 9d. Remaining Telnet state machine transitions: WONT, DONT, BINARY, NOP, SB escaped 0xFF & NULL guards */
+    modem_telnet_init(NULL, true);
+    modem_telnet_process_net_rx(NULL, tx_in, 2, acc_serial, sizeof(acc_serial), &raw_s_len, NULL, 0, NULL);
+    REQUIRE(modem_telnet_format_serial_tx(NULL, tx_in, 2, net_out, sizeof(net_out)) == 0);
+
+    modem_telnet_init(&tn, true);
+    /* Test non-0xFF capacity limit in format_serial_tx */
+    const uint8_t abc[3] = { 'A', 'B', 'C' };
+    REQUIRE(modem_telnet_format_serial_tx(&tn, abc, 3, net_out, 2) == 2);
+
+    static const uint8_t extra_wire[] = {
+        TELNET_IAC, TELNET_NOP,
+        TELNET_IAC, TELNET_WILL, TELOPT_BINARY,
+        TELNET_IAC, TELNET_DO,   TELOPT_BINARY,
+        TELNET_IAC, TELNET_DO,   99,            /* unsupported DO -> WONT */
+        TELNET_IAC, TELNET_WONT, TELOPT_BINARY,
+        TELNET_IAC, TELNET_WONT, 99,
+        TELNET_IAC, TELNET_DONT, TELOPT_BINARY,
+        TELNET_IAC, TELNET_DONT, 99,
+        /* Subnegotiation containing an escaped 0xFF 0xFF and then an unexpected IAC command */
+        TELNET_IAC, TELNET_SB, 42, 0xFF, 0xFF, TELNET_IAC, TELNET_NOP
+    };
+    modem_telnet_process_net_rx(&tn, extra_wire, sizeof(extra_wire),
+                                acc_serial, sizeof(acc_serial), &raw_s_len,
+                                acc_reply, 3, &raw_r_len); /* Tiny reply_max=3 exercises emit_reply3 overflow guard */
+    REQUIRE(tn.binary_rx == false && tn.binary_tx == false);
+    REQUIRE(raw_r_len == 3);
 }
 
 /* =========================================================================
@@ -863,20 +1049,41 @@ static void test_10_pacer_long_duration_rate_accuracy(void)
     modem_pacer_init(&pacer, 33600, 0);
     size_t burst_33k = modem_pacer_available_bytes(&pacer, 60000000ULL);
     REQUIRE(burst_33k == 84); /* 25 ms of 33600 bps = 840 bits = 84 bytes */
+
+    /* Verify modem_pacer_set_rate, dce_bps == 0 unthrottled mode, over-consume clamp & NULL guards */
+    modem_pacer_init(NULL, 300, 0);
+    modem_pacer_set_rate(NULL, 300, 0);
+    REQUIRE(modem_pacer_available_bytes(NULL, 1000) == 0);
+    modem_pacer_consume_bytes(NULL, 10);
+
+    modem_pacer_set_rate(&pacer, 14400, 1000ULL);
+    REQUIRE(pacer.dce_bps == 14400);
+    /* Over-consume more tokens than available -> clamps bit_tokens_fp to 0 */
+    modem_pacer_consume_bytes(&pacer, 5000);
+    REQUIRE(pacer.bit_tokens_fp == 0);
+
+    modem_pacer_set_rate(&pacer, 0, 2000ULL);
+    REQUIRE(modem_pacer_available_bytes(&pacer, 3000ULL) == 1024);
+    modem_pacer_consume_bytes(&pacer, 512);
 }
 
 /* =========================================================================
  * 11. Hayes AT Command Parser, Line Editor & Result Code Matrix
  * ========================================================================= */
 typedef struct {
-    char     tx_log[2048];
+    char     tx_log[4096];
     size_t   tx_len;
     char     dial_host[96];
     uint16_t dial_port;
     bool     dial_pulse;
     bool     dial_raw;
+    bool     dial_should_fail;
+    bool     answer_should_succeed;
     bool     hangup_called;
     bool     off_hook_state;
+    bool     returned_online;
+    bool     saved_pb;
+    bool     wifi_connected_cb;
     modem_profile_t nvram[2];
     bool     nvram_valid[2];
 } at_harness_t;
@@ -900,6 +1107,9 @@ static void harness_emit_tx(void *ctx, const char *data, size_t len)
 static bool harness_on_dial(void *ctx, const char *host, uint16_t port, bool pulse, bool raw)
 {
     at_harness_t *h = (at_harness_t *)ctx;
+    if (h->dial_should_fail) {
+        return false;
+    }
     strncpy(h->dial_host, host, sizeof(h->dial_host) - 1);
     h->dial_port  = port;
     h->dial_pulse = pulse;
@@ -907,11 +1117,48 @@ static bool harness_on_dial(void *ctx, const char *host, uint16_t port, bool pul
     return true;
 }
 
+static bool harness_on_answer(void *ctx)
+{
+    at_harness_t *h = (at_harness_t *)ctx;
+    return h->answer_should_succeed;
+}
+
 static void harness_on_hangup(void *ctx, bool off_hook)
 {
     at_harness_t *h = (at_harness_t *)ctx;
     h->hangup_called = true;
     h->off_hook_state = off_hook;
+}
+
+static bool harness_on_return_online(void *ctx)
+{
+    at_harness_t *h = (at_harness_t *)ctx;
+    h->returned_online = true;
+    return true;
+}
+
+static bool harness_save_phonebook(void *ctx, uint8_t slot, const char *entry)
+{
+    (void)slot;
+    (void)entry;
+    at_harness_t *h = (at_harness_t *)ctx;
+    h->saved_pb = true;
+    return true;
+}
+
+static bool harness_wifi_connect(void *ctx, const char *ssid, const char *pass)
+{
+    (void)ssid;
+    (void)pass;
+    at_harness_t *h = (at_harness_t *)ctx;
+    h->wifi_connected_cb = true;
+    return true;
+}
+
+static void harness_wifi_status(void *ctx, char *buf, size_t max_len)
+{
+    (void)ctx;
+    snprintf(buf, max_len, "WIFI: MOCK_CONNECTED");
 }
 
 static bool harness_save_profile(void *ctx, uint8_t idx, const modem_profile_t *prof)
@@ -937,15 +1184,59 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     memset(&h, 0, sizeof(h));
 
     modem_at_callbacks_t cbs = {
-        .emit_tx         = harness_emit_tx,
-        .on_dial         = harness_on_dial,
-        .on_hangup       = harness_on_hangup,
-        .on_save_profile = harness_save_profile,
-        .on_load_profile = harness_load_profile
+        .emit_tx           = harness_emit_tx,
+        .on_dial           = harness_on_dial,
+        .on_answer         = harness_on_answer,
+        .on_hangup         = harness_on_hangup,
+        .on_return_online  = harness_on_return_online,
+        .on_save_profile   = harness_save_profile,
+        .on_load_profile   = harness_load_profile,
+        .on_save_phonebook = harness_save_phonebook,
+        .on_wifi_connect   = harness_wifi_connect,
+        .on_wifi_status    = harness_wifi_status
     };
+
+    /* Null pointer guards */
+    modem_profile_load_factory(NULL);
+    modem_at_init(NULL, &cbs, &h);
+    REQUIRE(modem_at_get_modulation(NULL) == MODEM_MOD_V34_33600);
+    REQUIRE(modem_at_execute_line(NULL, "AT") == MODEM_RES_ERROR);
+    modem_at_feed_char(NULL, 'A');
 
     modem_at_t at;
     modem_at_init(&at, &cbs, &h);
+    REQUIRE(modem_at_execute_line(&at, NULL) == MODEM_RES_ERROR);
+
+    /* A/ on empty last_cmd buffer returns OK, and non-AT line returns NONE */
+    REQUIRE(modem_at_execute_line(&at, "A/") == MODEM_RES_OK);
+    REQUIRE(modem_at_execute_line(&at, "   NOT_AN_AT_CMD") == MODEM_RES_NONE);
+    REQUIRE(modem_at_execute_line(&at, "  AT  E1  V1  ") == MODEM_RES_OK);
+
+    /* Verify all S37 modulation codes, target bps, and modulation names */
+    static const uint8_t s37_codes[] = { 0, 1, 2, 3, 4, 5, 6, 9, 10, 12, 13, 14, 77 };
+    for (size_t i = 0; i < sizeof(s37_codes); i++) {
+        at.active.sregs[SREG_LINE_SPEED_CODE] = s37_codes[i];
+        modem_modulation_t m = modem_at_get_modulation(&at);
+        uint32_t bps = modem_at_get_target_bps(&at);
+        const char *name = modem_modulation_name(m);
+        REQUIRE(bps >= 300 && bps <= 56000);
+        REQUIRE(name != NULL && strlen(name) > 0);
+    }
+    REQUIRE(strlen(modem_modulation_name(MODEM_MOD_AUTO_V90)) > 0);
+
+    /* Verify all result codes in verbose mode (RING, CONNECT_1200, NO_DIALTONE @ X1/X4, NO_ANSWER, unknown) */
+    modem_at_execute_line(&at, "AT&FV1Q0X1");
+    modem_at_emit_result(&at, MODEM_RES_RING, 0);
+    modem_at_emit_result(&at, MODEM_RES_CONNECT_1200, 1200);
+    modem_at_emit_result(&at, MODEM_RES_NO_DIALTONE, 0);
+    modem_at_emit_result(&at, MODEM_RES_NO_ANSWER, 0);
+    modem_at_emit_result(&at, (modem_result_t)99, 0);
+    modem_at_execute_line(&at, "ATX4");
+    modem_at_emit_result(&at, MODEM_RES_NO_DIALTONE, 0);
+    REQUIRE(strstr(h.tx_log, "RING") != NULL);
+    REQUIRE(strstr(h.tx_log, "CONNECT 1200") != NULL);
+    REQUIRE(strstr(h.tx_log, "NO DIALTONE") != NULL);
+    REQUIRE(strstr(h.tx_log, "NO ANSWER") != NULL);
 
     /* 11a. Line editor boundary: Backspace on empty buffer (0 -> 0), type "ATX", BS -> "AT", CR */
     modem_at_feed_char(&at, '\b');
@@ -1035,7 +1326,75 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     REQUIRE(modem_at_execute_line(&at, "ATO") == MODEM_RES_NO_CARRIER);
     at.state = MODEM_STATE_ONLINE_COMMAND;
     REQUIRE(modem_at_execute_line(&at, "ATO") == MODEM_RES_CONNECT);
-    REQUIRE(at.state == MODEM_STATE_ONLINE);
+    REQUIRE(at.state == MODEM_STATE_ONLINE && h.returned_online);
+
+    /* 11h. ATA, ATH0/1, ATI0..7, AT&C/D/K/S/V/Z, all AT+MS= strings, A/ interactive stream & error paths */
+    h.answer_should_succeed = false;
+    REQUIRE(modem_at_execute_line(&at, "ATA") == MODEM_RES_NO_CARRIER);
+    h.answer_should_succeed = true;
+    REQUIRE(modem_at_execute_line(&at, "ATA") == MODEM_RES_NONE);
+
+    REQUIRE(modem_at_execute_line(&at, "ATH1") == MODEM_RES_OK && h.off_hook_state == true);
+    REQUIRE(modem_at_execute_line(&at, "ATH0") == MODEM_RES_OK && h.off_hook_state == false);
+    REQUIRE(modem_at_execute_line(&at, "ATH9") == MODEM_RES_ERROR);
+
+    /* Phonebook save, AT&V, ATI0..7 (with and without wifi callback), and ATD variations */
+    REQUIRE(modem_at_execute_line(&at, "AT&C1&D2&K3&S1&Z0=bbs.example.org:2323") == MODEM_RES_OK);
+    REQUIRE(h.saved_pb == true);
+    REQUIRE(modem_at_execute_line(&at, "ATI0I1I2I3I4I5&V") == MODEM_RES_OK);
+    REQUIRE(modem_at_execute_line(&at, "AT+WIFI?") == MODEM_RES_OK);
+
+    /* Also test ATI5 and AT+WIFI? when on_wifi_status callback is NULL */
+    at.cb.on_wifi_status = NULL;
+    REQUIRE(modem_at_execute_line(&at, "ATI6+WIFI?") == MODEM_RES_OK);
+    at.cb.on_wifi_status = harness_wifi_status;
+
+    /* Dial with modifiers (W, @, ,, trailing ;) and phonebook ATDS0 / ATD=0 / failures */
+    REQUIRE(modem_at_execute_line(&at, "ATDT W,@ bbs.example.org:23 ; ") == MODEM_RES_NONE);
+    REQUIRE(strcmp(h.dial_host, "bbs.example.org") == 0);
+    REQUIRE(modem_at_execute_line(&at, "ATDP S0") == MODEM_RES_NONE);
+    REQUIRE(modem_at_execute_line(&at, "ATD=0") == MODEM_RES_NONE);
+    REQUIRE(modem_at_execute_line(&at, "ATDS9") == MODEM_RES_ERROR); /* empty slot */
+    REQUIRE(modem_at_execute_line(&at, "ATDT ;") == MODEM_RES_ERROR); /* empty host */
+    h.dial_should_fail = true;
+    REQUIRE(modem_at_execute_line(&at, "ATDT 1.2.3.4") == MODEM_RES_NO_CARRIER);
+    h.dial_should_fail = false;
+
+    /* Dial with >96-char hostname truncation and with on_dial callback == NULL */
+    at.cb.on_dial = NULL;
+    REQUIRE(modem_at_execute_line(&at,
+        "ATDT verylonghostname012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789.example.org:23") == MODEM_RES_OK);
+    at.cb.on_dial = harness_on_dial;
+
+    /* Interactive A/ with echo enabled and bare LF handling */
+    modem_at_execute_line(&at, "ATE1");
+    modem_at_feed_char(&at, '\n');
+    modem_at_feed_char(&at, 'A');
+    modem_at_feed_char(&at, '/');
+
+    /* Test all AT+MS= modulation identifiers */
+    static const char *ms_cmds[] = {
+        "AT+MS=BELL103", "AT+MS=V21", "AT+MS=BELL212", "AT+MS=V22B",
+        "AT+MS=V22", "AT+MS=V32B", "AT+MS=V32", "AT+MS=V34", "AT+MS=V90"
+    };
+    for (size_t i = 0; i < sizeof(ms_cmds) / sizeof(ms_cmds[0]); i++) {
+        REQUIRE(modem_at_execute_line(&at, ms_cmds[i]) == MODEM_RES_OK);
+    }
+
+    /* ATZ fallback when on_load_profile returns false (slot 0 vs uninitialized slot) */
+    h.nvram_valid[0] = false;
+    REQUIRE(modem_at_execute_line(&at, "ATZ0") == MODEM_RES_OK);
+
+    /* Exhaustive invalid parameter / syntax error checks */
+    static const char *err_cmds[] = {
+        "ATE2", "ATI9", "ATL9", "ATM9", "ATQ9", "ATS0", "ATS0=999",
+        "ATV9", "ATX9", "ATZ9", "AT&C9", "AT&D9", "AT&K2", "AT&S9",
+        "AT&W9", "AT&Z99=foo", "AT&Z0", "AT&Q", "AT+MS=INVALID",
+        "AT+UNKNOWN", "AT$NET=9", "AT$LISTEN=0", "AT$UNKNOWN", "AT%"
+    };
+    for (size_t i = 0; i < sizeof(err_cmds) / sizeof(err_cmds[0]); i++) {
+        REQUIRE(modem_at_execute_line(&at, err_cmds[i]) == MODEM_RES_ERROR);
+    }
 }
 
 int main(void)
