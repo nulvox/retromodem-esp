@@ -26,7 +26,7 @@ ENTRYPOINT ["/bin/bash", "-c", "\
         -Icomponents/modem_core/include \
         components/modem_core/src/*.c \
         tests/test_modem_core.c \
-        -o /tmp/test_modem_core && \
+        -lm -o /tmp/test_modem_core && \
     /tmp/test_modem_core && \
     echo '[Container] Building ESP32-S3 firmware via idf.py...' && \
     idf.py -B \"${BUILD_DIR}\" set-target esp32s3 && \

@@ -31,12 +31,13 @@ typedef struct {
     int16_t     gain_q15;          /* 0..32767 linear amplitude */
 } modem_dds_t;
 
-/* 2nd-Order IIR Biquad Filter (Direct Form I in Q14 fixed-point) */
+/* 2nd-Order IIR Biquad Filter (Direct Form I in Q14 fixed-point with 1st-order error feedback) */
 typedef struct {
     int32_t b0, b1, b2;
     int32_t a1, a2;
     int32_t x1, x2;
     int32_t y1, y2;
+    int32_t err;
 } modem_biquad_t;
 
 /* Live 300-baud FSK Byte Serializer (1 start + 8 data + 1 stop bit) */

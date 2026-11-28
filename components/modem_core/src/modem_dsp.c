@@ -141,8 +141,10 @@ static int16_t biquad_step(modem_biquad_t *bq, int16_t x)
                 + (int64_t)bq->b1 * bq->x1
                 + (int64_t)bq->b2 * bq->x2
                 - (int64_t)bq->a1 * bq->y1
-                - (int64_t)bq->a2 * bq->y2;
+                - (int64_t)bq->a2 * bq->y2
+                + (int64_t)bq->err;
     int32_t y = (int32_t)(acc >> 14);
+    bq->err = (int32_t)(acc - ((int64_t)y * 16384));
     if (y > 32767)  y = 32767;
     if (y < -32768) y = -32768;
 
@@ -363,7 +365,7 @@ void modem_dsp_apply_command(modem_dsp_t *dsp, const audio_cmd_t *cmd)
         uint32_t ms = (cmd->dtmf_ms >= 40) ? cmd->dtmf_ms : 70;
         dsp->dtmf_on_samples  = (MODEM_DSP_SAMPLE_RATE * ms) / 1000;
         dsp->dtmf_off_samples = (MODEM_DSP_SAMPLE_RATE * ms) / 1000;
-        strncpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
+        memcpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
         dsp->dial_digits[sizeof(dsp->dial_digits) - 1] = '\0';
         dsp->dial_digit_idx = 0;
         if (dsp->dial_digits[0] != '\0') {
@@ -376,7 +378,7 @@ void modem_dsp_apply_command(modem_dsp_t *dsp, const audio_cmd_t *cmd)
     }
 
     case AUDIO_CMD_DIAL_PULSE:
-        strncpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
+        memcpy(dsp->dial_digits, cmd->digits, sizeof(dsp->dial_digits) - 1);
         dsp->dial_digits[sizeof(dsp->dial_digits) - 1] = '\0';
         dsp->dial_digit_idx = 0;
         if (dsp->dial_digits[0] != '\0') {

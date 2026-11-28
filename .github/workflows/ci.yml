@@ -38,7 +38,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run unit tests & verify 24 kHz DSP WAV synthesis
+      - name: Run unit tests, ASan/UBSan checks & verify 24 kHz DSP WAV synthesis
         run: |
           make test
+          make test-sanitize
           make wav

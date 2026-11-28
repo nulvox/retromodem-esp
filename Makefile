@@ -10,7 +10,7 @@ CFLAGS   := -std=c11 -Wall -Wextra -Werror -O2 -Icomponents/modem_core/include
 CORE_SRC := $(wildcard components/modem_core/src/*.c)
 OUT_DIR  ?= $(CURDIR)/dist
 
-.PHONY: all test wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
+.PHONY: all test test-sanitize wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
 
 all: test
 
@@ -18,7 +18,12 @@ test: tests/test_modem_core
 	./tests/test_modem_core
 
 tests/test_modem_core: $(CORE_SRC) tests/test_modem_core.c
-	$(CC) $(CFLAGS) $(CORE_SRC) tests/test_modem_core.c -o $@
+	$(CC) $(CFLAGS) $(CORE_SRC) tests/test_modem_core.c -lm -o $@
+
+test-sanitize: $(CORE_SRC) tests/test_modem_core.c
+	$(CC) $(CFLAGS) -g -fsanitize=address,undefined -fno-sanitize-recover=all $(CORE_SRC) tests/test_modem_core.c -lm -o tests/test_modem_core_san
+	./tests/test_modem_core_san
+	rm -f tests/test_modem_core_san
 
 tools/render_handshake_wav: $(CORE_SRC) tools/render_handshake_wav.c
 	$(CC) $(CFLAGS) $(CORE_SRC) tools/render_handshake_wav.c -o $@
