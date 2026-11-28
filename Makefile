@@ -39,7 +39,7 @@ firmware: test
 	cp -f build/bootloader/bootloader.bin "$(OUT_DIR)/"
 	cp -f build/partition_table/partition-table.bin "$(OUT_DIR)/"
 	cp -f build/flash_args "$(OUT_DIR)/"
-	esptool.py --chip esp32s3 merge_bin -o "$(OUT_DIR)/retromodem_esp_merged.bin" @build/flash_args
+	(cd build && esptool.py --chip esp32s3 merge_bin -o "$(OUT_DIR)/retromodem_esp_merged.bin" @flash_args)
 
 # Reproducible Nix Flake builds & flashing (no manual toolchain install needed)
 nix-test:

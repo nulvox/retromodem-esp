@@ -1,35 +1,66 @@
-name: Build & Release Firmware
+name: Release Firmware
 
 on:
   push:
-    branches: [ main ]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]*'
-  pull_request:
-    branches: [ main ]
-  workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build-firmware:
-    name: Test & Build ESP32-S3 Firmware
+  zizmor:
+    name: Zizmor Workflow Security Audit
     runs-on: ubuntu-latest
-    container:
-      image: docker.io/espressif/idf:v5.3.2
-
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Run host unit tests & render handshake WAV previews
+      - name: Run zizmor workflow security scanner
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true
+
+  unit-tests:
+    name: Core Unit & DSP Synthesizer Tests
+    needs: [ zizmor ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests & verify 24 kHz DSP WAV synthesis
         run: |
           make test
           make wav
 
-      - name: Build ESP32-S3 firmware & create merged flash image
+  build-firmware:
+    name: Build ESP32-S3 Firmware
+    needs: [ zizmor, unit-tests ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: docker.io/espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Render handshake WAV previews & build ESP32-S3 firmware
         run: |
+          make test
+          make wav
           . /opt/esp/idf/export.sh
           idf.py set-target esp32s3
           idf.py build
@@ -39,49 +70,67 @@ jobs:
           cp -f build/bootloader/bootloader.bin dist/
           cp -f build/partition_table/partition-table.bin dist/
           cp -f build/flash_args dist/
-          esptool.py --chip esp32s3 merge_bin \
-            -o dist/retromodem_esp_merged.bin \
-            @build/flash_args
+          (cd build && esptool.py --chip esp32s3 merge_bin \
+            -o ../dist/retromodem_esp_merged.bin \
+            @flash_args)
           cp -f handshake_*.wav dist/
           (cd dist && sha256sum *.bin *.elf *.wav > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: retromodem-esp32s3-firmware
           path: dist/*
 
-      - name: Publish GitHub Release on vX.Y.Z tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ zizmor, unit-tests, build-firmware ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          generate_release_notes: true
-          files: |
-            dist/retromodem_esp_merged.bin
-            dist/retromodem_esp.bin
-            dist/bootloader.bin
-            dist/partition-table.bin
-            dist/retromodem_esp.elf
-            dist/handshake_v34.wav
-            dist/handshake_v32bis.wav
-            dist/handshake_v22bis.wav
-            dist/handshake_bell103.wav
+          name: retromodem-esp32s3-firmware
+          path: dist
+
+      - name: Publish GitHub Release via gh CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          cat << 'EOF' > /tmp/release-notes.md
+          ### Quick Flash Instructions
+
+          Download **`retromodem_esp_merged.bin`** below (a single all-in-one image containing the bootloader, partition table, and firmware), plug in your ESP32-S3 via USB, and flash it using whichever option you prefer:
+
+          #### Option A: Flash with Podman or Docker (no tools to install)
+          ```bash
+          FIRMWARE=./retromodem_esp_merged.bin ./scripts/flash-container.sh
+          ```
+
+          #### Option B: Flash with Nix (no tools to install)
+          ```bash
+          FIRMWARE=./retromodem_esp_merged.bin nix run .#flash
+          ```
+
+          #### Option C: Flash in your Web Browser
+          Open [ESP Web Tool / ESPConnect](https://esp.huhn.me/) in Chrome or Edge, connect to your ESP32-S3, and flash `retromodem_esp_merged.bin` at offset **`0x0`**.
+          EOF
+          gh release create "${TAG_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${TAG_NAME}" \
+            --generate-notes \
+            --notes-file /tmp/release-notes.md \
+            dist/retromodem_esp_merged.bin \
+            dist/retromodem_esp.bin \
+            dist/bootloader.bin \
+            dist/partition-table.bin \
+            dist/retromodem_esp.elf \
+            dist/handshake_v34.wav \
+            dist/handshake_v32bis.wav \
+            dist/handshake_v22bis.wav \
+            dist/handshake_bell103.wav \
             dist/SHA256SUMS.txt
-          body: |
-            ### Quick Flash Instructions
-
-            Download **`retromodem_esp_merged.bin`** below (a single all-in-one image containing the bootloader, partition table, and firmware), plug in your ESP32-S3 via USB, and flash it using whichever option you prefer:
-
-            #### Option A: Flash with Podman or Docker (no tools to install)
-            ```bash
-            FIRMWARE=./retromodem_esp_merged.bin ./scripts/flash-container.sh
-            ```
-
-            #### Option B: Flash with Nix (no tools to install)
-            ```bash
-            FIRMWARE=./retromodem_esp_merged.bin nix run .#flash
-            ```
-
-            #### Option C: Flash in your Web Browser
-            Open [ESP Web Tool / ESPConnect](https://esp.huhn.me/) in Chrome or Edge, connect to your ESP32-S3, and flash `retromodem_esp_merged.bin` at offset **`0x0`**.

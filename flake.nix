@@ -93,9 +93,9 @@
               cp -f "$BUILD_DIR/bootloader/bootloader.bin" "$OUT_DIR/"
               cp -f "$BUILD_DIR/partition_table/partition-table.bin" "$OUT_DIR/"
               cp -f "$BUILD_DIR/flash_args" "$OUT_DIR/"
-              esptool.py --chip esp32s3 merge_bin \
+              (cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin \
                 -o "$OUT_DIR/retromodem_esp_merged.bin" \
-                @"$BUILD_DIR/flash_args"
+                @flash_args)
               echo "==> Artifacts written to $OUT_DIR:"
               ls -lh "$OUT_DIR"
             '';
