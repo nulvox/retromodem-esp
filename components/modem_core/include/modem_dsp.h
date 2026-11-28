@@ -13,14 +13,14 @@ extern "C" {
 
 /* ITU-T Self-Synchronizing Polynomial Scrambler */
 typedef enum {
-    SCRAMBLER_V22BIS = 0,          /* 1 + x^-14 + x^-17 (with 64-zero guard) */
+    SCRAMBLER_V22BIS = 0,          /* 1 + x^-14 + x^-17 (with 64-consecutive-1s guard per V.22bis 3.3) */
     SCRAMBLER_V32_GPC,             /* 1 + x^-18 + x^-23 (Call mode) */
     SCRAMBLER_V32_GPA              /* 1 + x^-5  + x^-23 (Answer mode) */
 } modem_scrambler_type_t;
 
 typedef struct {
     uint32_t                shift_reg;
-    uint8_t                 zero_run_count;
+    uint8_t                 ones_run_count;
     modem_scrambler_type_t  type;
 } modem_scrambler_t;
 

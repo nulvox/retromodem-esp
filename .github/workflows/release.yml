@@ -37,9 +37,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install SpanDSP telecom reference library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libspandsp-dev pkg-config
+
       - name: Run unit tests & verify 24 kHz DSP WAV synthesis
         run: |
           make test
+          make test-sanitize
+          make coverage
           make wav
 
   build-firmware:

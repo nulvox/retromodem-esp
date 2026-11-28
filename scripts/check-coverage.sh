@@ -39,13 +39,36 @@ for src in "${PROJECT_ROOT}"/components/modem_core/src/*.c; do
     CORE_GCNOS+=("${base}.gcno")
 done
 
-# 2. Compile the test driver WITHOUT --coverage so tests are excluded from metrics
+# 2. Auto-detect SpanDSP so external ground-truth tests run during coverage too
+SPANDSP_CFLAGS=()
+SPANDSP_LIBS=()
+if pkg-config --exists spandsp 2>/dev/null; then
+    SPANDSP_CFLAGS+=(-DHAVE_SPANDSP=1)
+    # shellcheck disable=SC2206
+    SPANDSP_CFLAGS+=($(pkg-config --cflags spandsp))
+    # shellcheck disable=SC2206
+    SPANDSP_LIBS+=($(pkg-config --libs spandsp))
+elif [[ -f /usr/include/spandsp.h ]]; then
+    SPANDSP_CFLAGS+=(-DHAVE_SPANDSP=1)
+    SPANDSP_LIBS+=(-lspandsp)
+elif command -v nix >/dev/null 2>&1; then
+    SDEV="$(nix build nixpkgs#spandsp.dev --no-link --print-out-paths 2>/dev/null || true)"
+    SLIB="$(nix build nixpkgs#spandsp --no-link --print-out-paths 2>/dev/null || true)"
+    TDEV="$(nix build nixpkgs#libtiff.dev --no-link --print-out-paths 2>/dev/null || true)"
+    if [[ -n "${SDEV}" && -n "${SLIB}" && -n "${TDEV}" ]]; then
+        SPANDSP_CFLAGS+=(-DHAVE_SPANDSP=1 "-I${SDEV}/include" "-I${TDEV}/include")
+        SPANDSP_LIBS+=("-L${SLIB}/lib" "-Wl,-rpath,${SLIB}/lib" -lspandsp)
+    fi
+fi
+
+# 3. Compile the test driver WITHOUT --coverage so tests are excluded from metrics
 "${CC_BIN}" -std=c11 -Wall -Wextra -Werror -O0 \
+    "${SPANDSP_CFLAGS[@]}" \
     -I"${PROJECT_ROOT}/components/modem_core/include" \
     -c "${PROJECT_ROOT}/tests/test_modem_core.c" -o test_modem_core.o
 
-# 3. Link and execute the test suite
-"${CC_BIN}" --coverage "${CORE_OBJS[@]}" test_modem_core.o -lm -o test_modem_core
+# 4. Link and execute the test suite
+"${CC_BIN}" --coverage "${CORE_OBJS[@]}" test_modem_core.o "${SPANDSP_LIBS[@]}" -lm -o test_modem_core
 ./test_modem_core
 
 # 4. Run gcov on core modules only

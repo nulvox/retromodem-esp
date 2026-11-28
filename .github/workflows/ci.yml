@@ -38,6 +38,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install SpanDSP telecom reference library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libspandsp-dev pkg-config
+
       - name: Run unit tests, ASan/UBSan checks, coverage gate (>=95%) & WAV synthesis
         run: |
           make test

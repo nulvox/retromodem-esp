@@ -78,7 +78,7 @@ Instead of playing WAV recordings or faking handshakes with random noise sweeps,
    - Guarantees zero phase discontinuity during FSK symbol transitions and V.8/V.34 probing tones.
 2. **ITU-T Self-Synchronizing Scrambler (LFSR):**
    - Real modems never transmit raw idle zeros during training or carrier; they feed all bits through a polynomial scrambler so the spectrum is flat and clock recovery stays locked.
-   - **V.22bis / V.26ter Scrambler:** $G(x) = 1 + x^{-14} + x^{-17}$ (with 64-bit consecutive-0 guard).
+   - **V.22bis / V.26ter Scrambler:** $G(x) = 1 + x^{-14} + x^{-17}$ (with 64-bit consecutive-1s guard per ITU-T V.22bis §3.3).
    - **V.32 / V.32bis / V.34 Call/Answer Scramblers:**
      - Call mode ($GPC$): $1 + x^{-18} + x^{-23}$
      - Answer mode ($GPA$): $1 + x^{-5} + x^{-23}$
