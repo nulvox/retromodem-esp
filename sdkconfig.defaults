@@ -1,0 +1,26 @@
+# ESP32-S3 Retro Modem - ESP-IDF Default Configuration
+CONFIG_IDF_TARGET="esp32s3"
+
+# CPU & Clocks (240 MHz dual-core for real-time DSP on Core 1)
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Flash & PSRAM (8MB Flash defaults; compatible with N8R2 and N8R8)
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+# FreeRTOS (1000 Hz tick for 1ms timing resolution & 15ms LED pulse stretching)
+CONFIG_FREERTOS_HZ=1000
+
+# TinyUSB CDC-ACM on ESP32-S3 Native USB OTG (GPIO19 / GPIO20)
+CONFIG_TINYUSB_CDC_ENABLED=y
+CONFIG_TINYUSB_CDC_COUNT=1
+CONFIG_TINYUSB_CDC_RX_BUFSIZE=2048
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=2048
+
+# LwIP TCP/IP Tuning for low-latency BBS interactive sessions & ZMODEM backpressure
+CONFIG_LWIP_SO_RCVBUF=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
+CONFIG_LWIP_TCP_WND_DEFAULT=8192
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
+
+# NVS Flash for modem profiles (0 & 1), S-registers, Wi-Fi credentials, and 10-slot phonebook
+CONFIG_NVS_ENCRYPTION=n

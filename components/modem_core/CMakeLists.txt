@@ -1,0 +1,10 @@
+idf_component_register(
+    SRCS
+        "src/modem_dsp.c"
+        "src/modem_at.c"
+        "src/modem_escape.c"
+        "src/modem_telnet.c"
+        "src/modem_pacer.c"
+    INCLUDE_DIRS
+        "include"
+)
