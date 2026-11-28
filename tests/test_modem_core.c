@@ -73,6 +73,14 @@
 #include "modem_telnet.h"
 #include "modem_pacer.h"
 #include "modem_at.h"
+#include "modem_session.h"
+
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #if defined(HAVE_SPANDSP)
 #include <spandsp.h>
@@ -1719,6 +1727,393 @@ static void test_12_spandsp_external_reference_verification(void)
 }
 #endif /* HAVE_SPANDSP */
 
+/* =========================================================================
+ * 13. Real Kernel TCP Socket & End-to-End Modem Session Integration Suite
+ * ========================================================================= */
+typedef struct {
+    modem_session_t sess;
+    modem_dsp_t     dsp;
+    char            serial_tx_buf[4096];
+    size_t          serial_tx_len;
+    unsigned        fsk_tx_pushed;
+    unsigned        fsk_rx_pushed;
+    modem_profile_t stored_prof[2];
+    bool            stored_valid[2];
+} e2e_modem_t;
+
+static void e2e_clear_serial(e2e_modem_t *m)
+{
+    m->serial_tx_len = 0;
+    m->serial_tx_buf[0] = '\0';
+}
+
+static void e2e_hal_serial_tx(void *ctx, const uint8_t *data, size_t len)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    if (m->serial_tx_len + len < sizeof(m->serial_tx_buf)) {
+        memcpy(&m->serial_tx_buf[m->serial_tx_len], data, len);
+        m->serial_tx_len += len;
+        m->serial_tx_buf[m->serial_tx_len] = '\0';
+    }
+}
+
+static void e2e_hal_audio_cmd(void *ctx, const audio_cmd_t *cmd)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    modem_dsp_apply_command(&m->dsp, cmd);
+}
+
+static void e2e_hal_fsk_push(void *ctx, bool is_rx, uint8_t byte)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    if (is_rx) {
+        m->fsk_rx_pushed++;
+        modem_dsp_push_fsk_rx_byte(&m->dsp, byte);
+    } else {
+        m->fsk_tx_pushed++;
+        modem_dsp_push_fsk_tx_byte(&m->dsp, byte);
+    }
+}
+
+static bool e2e_hal_save_prof(void *ctx, uint8_t idx, const modem_profile_t *prof)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    if (idx > 1) return false;
+    m->stored_prof[idx] = *prof;
+    m->stored_valid[idx] = true;
+    return true;
+}
+
+static bool e2e_hal_load_prof(void *ctx, uint8_t idx, modem_profile_t *prof_out)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    if (idx > 1 || !m->stored_valid[idx]) return false;
+    *prof_out = m->stored_prof[idx];
+    return true;
+}
+
+static bool e2e_hal_save_pb(void *ctx, uint8_t slot, const char *entry)
+{
+    (void)ctx;
+    (void)slot;
+    (void)entry;
+    return true;
+}
+
+static bool e2e_hal_wifi_conn(void *ctx, const char *ssid, const char *pass)
+{
+    (void)ssid;
+    (void)pass;
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    m->sess.wifi_connected = true;
+    strcpy(m->sess.wifi_ip_str, "127.0.0.1");
+    return true;
+}
+
+/* Advance simulated time + DSP rendering until current DSP sequence finishes */
+static void e2e_advance_until_audio_done(e2e_modem_t *m, uint64_t *now_us, bool dtr, bool rts)
+{
+    int16_t pcm[1200]; /* 50 ms block @ 24 kHz */
+    int guard = 0;
+    while (!modem_dsp_is_sequence_done(&m->dsp) && guard < 500) {
+        modem_dsp_render(&m->dsp, pcm, 1200);
+        *now_us += 50000ULL;
+        guard++;
+    }
+    modem_session_step(&m->sess, *now_us, dtr, rts, modem_dsp_is_sequence_done(&m->dsp));
+}
+
+static int create_local_tcp_server(uint16_t *port_out)
+{
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(srv >= 0);
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    REQUIRE(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    REQUIRE(listen(srv, 2) == 0);
+
+    socklen_t len = sizeof(addr);
+    REQUIRE(getsockname(srv, (struct sockaddr *)&addr, &len) == 0);
+    *port_out = ntohs(addr.sin_port);
+    return srv;
+}
+
+static void test_13_real_tcp_socket_end_to_end_session(void)
+{
+    /* Null guards */
+    modem_session_init(NULL, NULL, NULL);
+    modem_session_shutdown(NULL);
+    REQUIRE(modem_session_bind_listener(NULL, 0, NULL) == -1);
+    modem_session_receive_serial(NULL, (const uint8_t *)"AT", 2, 0);
+    modem_session_step(NULL, 0, true, true, true);
+
+    e2e_modem_t m;
+    memset(&m, 0, sizeof(m));
+    modem_dsp_init(&m.dsp);
+
+    modem_session_hal_t hal = {
+        .serial_tx      = e2e_hal_serial_tx,
+        .audio_cmd      = e2e_hal_audio_cmd,
+        .fsk_push_byte  = e2e_hal_fsk_push,
+        .save_profile   = e2e_hal_save_prof,
+        .load_profile   = e2e_hal_load_prof,
+        .save_phonebook = e2e_hal_save_pb,
+        .wifi_connect   = e2e_hal_wifi_conn,
+        .wifi_status    = NULL
+    };
+    modem_session_init(&m.sess, &hal, &m);
+
+    uint64_t now_us = 1000000ULL;
+
+    /* 13a. Configure profile, connect Wi-Fi, and verify idle DCE lines & LEDs */
+    const char *init_cmd = "ATS37=5&C1&D2&S1&K3&W0+WIFI=\"LocalBBS\",\"pass\"+WIFI?&Z0=127.0.0.1\r";
+    modem_session_receive_serial(&m.sess, (const uint8_t *)init_cmd, strlen(init_cmd), now_us);
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(strstr(m.serial_tx_buf, "OK") != NULL);
+    REQUIRE(m.sess.hw_lines.dcd_out == false);
+    REQUIRE(m.sess.hw_lines.dsr_out == false);
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_WIFI) != 0);
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_SD) != 0);
+    /* Verify 15 ms SD LED monostable pulse stretcher turns off after 20 ms */
+    now_us += 20000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_SD) == 0);
+
+    /* 13b. Start a real local TCP BBS server on 127.0.0.1 and dial it via ATDT */
+    uint16_t bbs_port = 0;
+    int bbs_srv = create_local_tcp_server(&bbs_port);
+
+    e2e_clear_serial(&m);
+    char dial_cmd[64];
+    snprintf(dial_cmd, sizeof(dial_cmd), "ATDT 127.0.0.1:%u\r", (unsigned)bbs_port);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_DIALING_DIGITS);
+    REQUIRE(m.sess.off_hook == true);
+
+    /* Complete DTMF dialing -> transitions to RINGBACK_CONNECTING & connects real TCP socket */
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_RINGBACK_CONNECTING);
+    REQUIRE(m.sess.tcp_sock >= 0);
+
+    /* Accept the client connection on our local BBS server socket */
+    struct sockaddr_in cli_addr;
+    socklen_t cli_len = sizeof(cli_addr);
+    int bbs_peer = accept(bbs_srv, (struct sockaddr *)&cli_addr, &cli_len);
+    REQUIRE(bbs_peer >= 0);
+
+    /* Complete Ringback -> transitions to HANDSHAKING */
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_HANDSHAKING);
+
+    /* Complete V.22bis Handshake -> transitions to ONLINE and emits CONNECT 2400 */
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_ONLINE);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+    REQUIRE(m.sess.hw_lines.dcd_out == true);
+    REQUIRE(m.sess.hw_lines.dsr_out == true);
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_CD) != 0);
+    REQUIRE(strstr(m.serial_tx_buf, "CONNECT 2400") != NULL);
+
+    /*
+     * 13c. Live TCP Data Bridge:
+     *   - BBS server sends Telnet IAC DO TTYPE + binary ZMODEM payload {'Z', 0xFF, 0xFF, '!'}
+     *   - Verify RTS flow control stall when rts_active == false
+     *   - Verify Telnet reply IAC WILL TTYPE arrives at BBS server and {'Z', 0xFF, '!'} arrives at DTE
+     */
+    e2e_clear_serial(&m);
+    const uint8_t bbs_to_modem[] = {
+        TELNET_IAC, TELNET_DO, TELOPT_TTYPE,
+        'Z', 0xFF, 0xFF, '!'
+    };
+    REQUIRE(send(bbs_peer, bbs_to_modem, sizeof(bbs_to_modem), 0) == (ssize_t)sizeof(bbs_to_modem));
+
+    /* Advance 100 ms with RTS deasserted (rts_active = false) -> must stall RX */
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, false, true);
+    REQUIRE(m.serial_tx_len == 0);
+
+    /* Now assert RTS (rts_active = true) -> reads from socket at paced 2400 bps (6 bytes/burst), unescapes 0xFF, pulses RD LED */
+    modem_session_step(&m.sess, now_us, true, true, true);
+    now_us += 10000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.serial_tx_len == 3);
+    REQUIRE((uint8_t)m.serial_tx_buf[0] == 'Z' &&
+            (uint8_t)m.serial_tx_buf[1] == 0xFF &&
+            (uint8_t)m.serial_tx_buf[2] == '!');
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_RD) != 0);
+
+    uint8_t bbs_rx_buf[32];
+    ssize_t bbs_got = recv(bbs_peer, bbs_rx_buf, sizeof(bbs_rx_buf), 0);
+    REQUIRE(bbs_got == 3);
+    REQUIRE(bbs_rx_buf[0] == TELNET_IAC && bbs_rx_buf[1] == TELNET_WILL && bbs_rx_buf[2] == TELOPT_TTYPE);
+
+    /* Send binary byte 0xFF from DTE -> verify doubled 0xFF 0xFF arrives at BBS server */
+    const uint8_t dte_to_bbs[] = { 'M', 0xFF, 'N' };
+    modem_session_receive_serial(&m.sess, dte_to_bbs, sizeof(dte_to_bbs), now_us);
+    bbs_got = recv(bbs_peer, bbs_rx_buf, sizeof(bbs_rx_buf), 0);
+    REQUIRE(bbs_got == 4);
+    REQUIRE(bbs_rx_buf[0] == 'M' && bbs_rx_buf[1] == 0xFF && bbs_rx_buf[2] == 0xFF && bbs_rx_buf[3] == 'N');
+
+    /*
+     * 13d. TIES +++ Escape (with mid-sequence timeout flush test first), ATO, and AT&D1 / AT&D2 DTR Drop
+     */
+    now_us += 1200000ULL; /* > 1.0s pre-guard silence */
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"+", 1, now_us);
+    now_us += 1200000ULL; /* timeout after single '+' -> check_timer flushes '+' to BBS */
+    modem_session_step(&m.sess, now_us, true, true, true);
+    bbs_got = recv(bbs_peer, bbs_rx_buf, sizeof(bbs_rx_buf), 0);
+    REQUIRE(bbs_got == 1 && bbs_rx_buf[0] == '+');
+
+    /* Now send full "+++" and wait 1.2s post-guard -> escapes to ONLINE_COMMAND */
+    now_us += 100000ULL;
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"+++", 3, now_us);
+    now_us += 1200000ULL;
+    e2e_clear_serial(&m);
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE_COMMAND);
+    REQUIRE(strstr(m.serial_tx_buf, "OK") != NULL);
+
+    /* Configure AT&D1 and return online with ATO */
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT&D1O\r", 7, now_us);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+
+    /* Drop DTR under AT&D1 -> escapes to ONLINE_COMMAND without closing socket */
+    modem_session_step(&m.sess, now_us, false, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE_COMMAND);
+    REQUIRE(m.sess.tcp_sock >= 0);
+
+    /* Restore DTR, switch to AT&D2, return online with ATO, and drop DTR -> hangs up & closes TCP socket! */
+    modem_session_step(&m.sess, now_us, true, true, true);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT&D2O\r", 7, now_us);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+
+    e2e_clear_serial(&m);
+    modem_session_step(&m.sess, now_us, false, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(m.sess.tcp_sock == -1);
+    REQUIRE(m.sess.hw_lines.dcd_out == false);
+    REQUIRE(strstr(m.serial_tx_buf, "NO CARRIER") != NULL);
+    /* Verify BBS server sees clean TCP EOF (recv == 0) */
+    REQUIRE(recv(bbs_peer, bbs_rx_buf, sizeof(bbs_rx_buf), 0) == 0);
+    close(bbs_peer);
+    close(bbs_srv);
+
+    /*
+     * 13e. Keypress Abort During Dialing, Real ECONNREFUSED (BUSY), and Unresolvable Host (NO ANSWER)
+     */
+    /* Start dialing and abort immediately with a keypress */
+    e2e_clear_serial(&m);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    REQUIRE(m.sess.at.state == MODEM_STATE_DIALING);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)" ", 1, now_us + 1000);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(strstr(m.serial_tx_buf, "NO CARRIER") != NULL);
+
+    /* Dial the now-closed bbs_port on 127.0.0.1 -> kernel returns ECONNREFUSED -> Busy tone -> BUSY */
+    e2e_clear_serial(&m);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    e2e_advance_until_audio_done(&m, &now_us, true, true); /* finishes DTMF -> connects -> ECONNREFUSED */
+    e2e_advance_until_audio_done(&m, &now_us, true, true); /* finishes Ringback -> starts Busy tone */
+    REQUIRE(m.sess.call_stage == CALL_STAGE_FAIL_TONE);
+    e2e_advance_until_audio_done(&m, &now_us, true, true); /* finishes Busy tone -> emits BUSY */
+    REQUIRE(m.sess.call_stage == CALL_STAGE_IDLE);
+    REQUIRE(strstr(m.serial_tx_buf, "BUSY") != NULL);
+
+    /* Dial an invalid address (256.1.1.1) -> getaddrinfo fails -> Reorder tone -> NO ANSWER */
+    e2e_clear_serial(&m);
+    const char *bad_dial = "ATDP 256.1.1.1:23\r";
+    modem_session_receive_serial(&m.sess, (const uint8_t *)bad_dial, strlen(bad_dial), now_us);
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_FAIL_TONE);
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(strstr(m.serial_tx_buf, "NO ANSWER") != NULL);
+
+    /*
+     * 13f. Inbound TCP Listener: RING, RI pin pulsing, Manual ATA, Remote Hangup,
+     *      and ATS0=1 Auto-Answer @ 300-baud Live FSK + AT&D3 Hard Reset
+     */
+    uint16_t listen_port = 0;
+    REQUIRE(modem_session_bind_listener(&m.sess, 0, &listen_port) == 0);
+    REQUIRE(listen_port > 0);
+    /* Re-binding replaces previous listener cleanly */
+    REQUIRE(modem_session_bind_listener(&m.sess, 0, &listen_port) == 0);
+
+    int caller_fd = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(caller_fd >= 0);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(listen_port);
+    REQUIRE(connect(caller_fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+
+    e2e_clear_serial(&m);
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_RINGING);
+    REQUIRE(m.sess.hw_lines.ri_out == true);
+    REQUIRE((m.sess.hw_lines.led_mask & MODEM_LED_BIT_AA) != 0);
+    REQUIRE(strstr(m.serial_tx_buf, "RING") != NULL);
+
+    /* Advance past 1/3 ring cadence -> RI pin drops low between rings */
+    now_us += 1500000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.sess.hw_lines.ri_out == false);
+
+    /* Answer manually with ATA */
+    e2e_clear_serial(&m);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"ATA\r", 4, now_us);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_HANDSHAKING);
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+    REQUIRE(strstr(m.serial_tx_buf, "CONNECT 2400") != NULL);
+
+    /* Remote caller closes TCP connection -> modem detects EOF and emits NO CARRIER */
+    e2e_clear_serial(&m);
+    close(caller_fd);
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(strstr(m.serial_tx_buf, "NO CARRIER") != NULL);
+
+    /* Now configure ATS0=1 (Auto-Answer on 1st ring), S37=1 (300 bps Bell 103), M2 (Live FSK), &D3 (Reset) */
+    const char *aa_cfg = "ATH1H0S0=1S37=1M2&D3\r";
+    modem_session_receive_serial(&m.sess, (const uint8_t *)aa_cfg, strlen(aa_cfg), now_us);
+
+    caller_fd = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(caller_fd >= 0);
+    REQUIRE(connect(caller_fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    /* Auto-answered immediately on ring 1! */
+    REQUIRE(m.sess.call_stage == CALL_STAGE_HANDSHAKING);
+    e2e_advance_until_audio_done(&m, &now_us, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+
+    /* Exchange 1 byte each way at 300-baud ATM2 -> verifies live FSK callbacks fire */
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"A", 1, now_us);
+    REQUIRE(m.fsk_tx_pushed == 1);
+    REQUIRE(send(caller_fd, "B", 1, 0) == 1);
+    now_us += 50000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.fsk_rx_pushed == 1);
+
+    /* Drop DTR under AT&D3 -> closes call and resets profile to stored Profile 0 (2400 bps) */
+    modem_session_step(&m.sess, now_us, false, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(modem_at_get_target_bps(&m.sess.at) == 2400);
+
+    close(caller_fd);
+    modem_session_shutdown(&m.sess);
+}
+
 int main(void)
 {
     printf("=== RetroModem-ESP Engineering & DSP Verification Suite ===\n");
@@ -1757,11 +2152,14 @@ int main(void)
     test_11_hayes_at_engine_and_boundary_conditions();
 
 #if defined(HAVE_SPANDSP)
-    printf(" [12/12] External SpanDSP (libspandsp) ground-truth demodulation (DTMF, ANSam, V.8, V.22bis 16-QAM, V.21/Bell103)...\n");
+    printf(" [12/13] External SpanDSP (libspandsp) ground-truth demodulation (DTMF, ANSam, V.8, V.22bis 16-QAM, V.21/Bell103)...\n");
     test_12_spandsp_external_reference_verification();
 #else
-    printf(" [12/12] External SpanDSP (libspandsp) ground-truth suite skipped (compile with -DHAVE_SPANDSP=1 -lspandsp)\n");
+    printf(" [12/13] External SpanDSP (libspandsp) ground-truth suite skipped (compile with -DHAVE_SPANDSP=1 -lspandsp)\n");
 #endif
+
+    printf(" [13/13] Real kernel TCP socket & end-to-end modem session lifecycle integration...\n");
+    test_13_real_tcp_socket_end_to_end_session();
 
     printf("=== PASSED: All test suites (%u assertions verified) ===\n", g_assertions_passed);
     return 0;
