@@ -1,0 +1,101 @@
+# User's Guide: Calling Your First BBS
+
+Once your modem is connected to Wi-Fi (see [Getting Started](getting-started.md)), you control it by typing classic `AT` commands directly into your terminal program—just like a 1990s USRobotics or Hayes modem.
+
+---
+
+## 1. Dialing a Bulletin Board System (BBS)
+
+Instead of dialing a 7-digit telephone number, type `ATDT` followed by the internet address (`hostname` or `hostname:port`) of any Telnet BBS:
+
+```text
+ATDT bbs.fozztexx.com:23
+```
+
+If you have a speaker connected, you'll hear:
+1. The mechanical click of the phone relay going off-hook.
+2. A dial tone, interrupted by Touch-Tone (DTMF) dialing beeps.
+3. A ringback tone while the modem reaches the remote BBS across the internet.
+4. The modem handshake screech and equalizer training, followed by `CONNECT 33600` on your screen.
+
+### Prefer Rotary Pulse Dialing?
+If you want to hear the rapid mechanical clicking of an old rotary phone (`10 pulses per second`) instead of Touch-Tone beeps, dial with `ATDP`:
+```text
+ATDP bbs.fozztexx.com:23
+```
+
+---
+
+## 2. Time-Traveling Through Modem Eras & Speeds
+
+By default, the modem connects like a mid-1990s **33.6k (V.34)** modem. If you want to experience the authentic handshake audio and exact text-scrolling speed of an earlier era, set register **`S37`** before dialing:
+
+| Command | Era & Handshake Sound | Connection Speed |
+| :--- | :--- | :--- |
+| `ATS37=1` | **Bell 103 (Late 1970s / Early 1980s)** — Simple two-tone whistle | **300 bps** |
+| `ATS37=3` | **Bell 212A (Mid 1980s)** — Classic 1200-baud home computer modem | **1,200 bps** |
+| `ATS37=5` | **ITU-T V.22bis (Late 1980s)** — Two-stage 2400-baud static burst | **2,400 bps** |
+| `ATS37=10` | **ITU-T V.32bis (Early 1990s)** — Iconic "bong-bong" echo-canceller training | **14,400 bps** |
+| `ATS37=13` | **ITU-T V.34 (Mid 1990s, Default)** — Warble, dual-bong, and line-probing screech | **33,600 bps** |
+| `ATS37=14` | **ITU-T V.90 (Late 1990s)** — 56k dial-up era | **56,000 bps** |
+
+> **Fun Easter Egg for 300-Baud Fans:**  
+> If you select 300 baud (`ATS37=1`) and keep the speaker turned on during the call (`ATM2`), the modem feeds the actual live characters arriving from the BBS through its 300-baud audio modulator. You'll hear the real text chirping out of the speaker as it prints across your screen, just like an old acoustic coupler!
+
+---
+
+## 3. Saving Favorite BBSs to the Phonebook
+
+You can store up to 10 favorite BBS addresses (slots `0` through `9`) inside the modem's permanent memory so you don't have to type long hostnames every time:
+
+```text
+AT&Z0=bbs.fozztexx.com:23
+AT&Z1=particlesbbs.dyndns.org:6400
+AT&W0
+```
+
+To dial any saved slot, just type `ATDS` and the slot number:
+```text
+ATDS0
+```
+
+To see all your saved phonebook numbers and current settings:
+```text
+AT&V
+```
+
+---
+
+## 4. Controlling the Built-In Speaker
+
+You can adjust the speaker volume or mute it at any time:
+
+### Speaker Volume (`ATL`)
+- `ATL0` — Very quiet
+- `ATL1` — Low
+- `ATL2` — Medium (default)
+- `ATL3` — Loud
+
+### Speaker Behavior (`ATM`)
+- `ATM0` — Always muted
+- `ATM1` — On during dialing and handshake, then muted once connected (default)
+- `ATM2` — Always on (even after connected)
+- `ATM3` — Muted while dialing, on during the handshake, muted once connected
+
+*(Remember to type `AT&W0` if you want to save your volume setting as the power-on default!)*
+
+---
+
+## 5. Handy Everyday Commands
+
+| What You Want to Do | What to Type |
+| :--- | :--- |
+| **Repeat the last command** (great for redialing a busy BBS) | `A/` *(executes immediately without pressing Enter)* |
+| **Pause a call to enter a command** without hanging up | Wait 1 second, type `+++`, and wait 1 second |
+| **Resume your call** after typing `+++` | `ATO` |
+| **Hang up the call** | `ATH` |
+| **View device & firmware info** | `ATI0` or `ATI3` |
+| **View current settings & phonebook** | `AT&V` |
+| **Save current settings to permanent memory** | `AT&W0` |
+| **Restore factory default settings** | `AT&F` |
+| **Preview handshake sounds as `.wav` files on your PC** | Run `make wav` in the project folder |
