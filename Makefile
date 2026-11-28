@@ -10,7 +10,7 @@ CFLAGS   := -std=c11 -Wall -Wextra -Werror -O2 -Icomponents/modem_core/include
 CORE_SRC := $(wildcard components/modem_core/src/*.c)
 OUT_DIR  ?= $(CURDIR)/dist
 
-.PHONY: all test wav firmware nix-test nix-firmware container-build clean
+.PHONY: all test wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
 
 all: test
 
@@ -41,16 +41,24 @@ firmware: test
 	cp -f build/flash_args "$(OUT_DIR)/"
 	esptool.py --chip esp32s3 merge_bin -o "$(OUT_DIR)/retromodem_esp_merged.bin" @build/flash_args
 
-# Reproducible Nix Flake builds (no manual toolchain install needed)
+# Reproducible Nix Flake builds & flashing (no manual toolchain install needed)
 nix-test:
 	nix build .#host-tools
 
 nix-firmware:
 	OUT_DIR="$(OUT_DIR)" nix run .#build-firmware
 
-# OCI-compliant container build (auto-detects Podman or Docker, mounts $(OUT_DIR) to /out)
+nix-flash:
+	OUT_DIR="$(OUT_DIR)" nix run .#flash
+
+# OCI-compliant container build & flashing (auto-detects Podman or Docker)
 container-build:
 	OUT_DIR="$(OUT_DIR)" ./scripts/build-container.sh
+
+container-flash:
+	OUT_DIR="$(OUT_DIR)" ./scripts/flash-container.sh
+
+flash: container-flash
 
 clean:
 	rm -rf build dist tests/test_modem_core tools/render_handshake_wav *.wav result

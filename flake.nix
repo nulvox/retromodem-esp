@@ -100,10 +100,52 @@
               ls -lh "$OUT_DIR"
             '';
           };
+
+          # Helper script to flash an ESP32-S3 (uses pre-built release binary or builds if missing)
+          firmware-flasher = pkgs.writeShellApplication {
+            name = "retromodem-flash";
+            runtimeInputs = [
+              pkgs.esptool
+              pkgs.coreutils
+            ];
+            text = ''
+              set -euo pipefail
+              OUT_DIR="''${OUT_DIR:-$PWD/dist}"
+              FIRMWARE_BIN="''${FIRMWARE:-$OUT_DIR/retromodem_esp_merged.bin}"
+              BAUD="''${BAUD:-460800}"
+
+              if [[ ! -f "$FIRMWARE_BIN" ]]; then
+                echo "==> No firmware binary found at $FIRMWARE_BIN; building now..."
+                OUT_DIR="$OUT_DIR" "${firmware-builder}/bin/retromodem-build-firmware"
+              fi
+
+              if [[ -z "''${PORT:-}" ]]; then
+                for candidate in /dev/serial/by-id/*Espressif* /dev/ttyACM* /dev/ttyUSB*; do
+                  if [[ -e "$candidate" ]]; then
+                    PORT="$(readlink -f "$candidate")"
+                    break
+                  fi
+                done
+              fi
+
+              if [[ -z "''${PORT:-}" || ! -e "''${PORT:-}" ]]; then
+                echo "Error: Could not auto-detect ESP32-S3 USB serial port." >&2
+                echo "Plug in the board or pass PORT=/dev/ttyACM0 nix run .#flash" >&2
+                exit 1
+              fi
+
+              echo "==> Flashing $FIRMWARE_BIN to $PORT @ $BAUD baud..."
+              esptool.py --chip esp32s3 -p "$PORT" -b "$BAUD" \
+                --before default_reset --after hard_reset \
+                write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m \
+                0x0 "$FIRMWARE_BIN"
+              echo "==> Done! Your ESP32-S3 Retro Modem is flashed and ready."
+            '';
+          };
         in
         {
           default = host-tools;
-          inherit host-tools firmware-builder;
+          inherit host-tools firmware-builder firmware-flasher;
         });
 
       checks = forAllSystems (system: {
@@ -114,6 +156,10 @@
         build-firmware = {
           type = "app";
           program = "${self.packages.${system}.firmware-builder}/bin/retromodem-build-firmware";
+        };
+        flash = {
+          type = "app";
+          program = "${self.packages.${system}.firmware-flasher}/bin/retromodem-flash";
         };
       });
 
@@ -142,7 +188,9 @@
               echo "  - Run 'make test'            for host DSP & protocol unit tests"
               echo "  - Run 'make wav'             to render sample ITU-T handshake WAVs"
               echo "  - Run 'make nix-firmware'    to build ESP32-S3 firmware to ./dist"
+              echo "  - Run 'make nix-flash'       to flash the ESP32-S3 over USB"
               echo "  - Run 'make container-build' to build in OCI container (Podman/Docker)"
+              echo "  - Run 'make container-flash' to flash via OCI container (Podman/Docker)"
             '';
           };
 
