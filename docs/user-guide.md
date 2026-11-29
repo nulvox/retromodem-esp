@@ -24,6 +24,13 @@ If you want to hear the rapid mechanical clicking of an old rotary phone (`10 pu
 ATDP bbs.fozztexx.com:23
 ```
 
+### Calling TLS-Secured Modern BBSs (`ATDTS`)
+Vintage 1980s and 1990s machines lack the CPU horsepower and modern cipher suites to negotiate TLS 1.2 / TLS 1.3 natively. Add the **`S`** dial modifier (`ATDTS` or `ATDPS`) to have the ESP32-S3 wrap the connection in TLS (defaulting to `telnets` port `992` if no port is specified):
+```text
+ATDTS bbs.example.com:992
+```
+By default, certificate verification is permissive (`AT$TLSVFY=0`) to support self-signed hobbyist BBS certificates; enable strict root CA verification with `AT$TLSVFY=1`.
+
 ---
 
 ## 2. Time-Traveling Through Modem Eras & Speeds
@@ -99,6 +106,8 @@ You can adjust the speaker volume or mute it at any time:
 | **Save current settings to permanent memory** | `AT&W0` |
 | **Restore factory default settings** | `AT&F` |
 | **Change local RS-232 serial port baud rate** (`300`..`230400`) | `AT$BAUD=9600` *(or `AT$BAUD?` to query)* |
+| **Select active host port** (`AUTO`, `RS232`, or `USB`) | `AT$PORT=AUTO` / `AT$PORT=RS232` / `AT$PORT=USB` *(or `AT$PORT?`)* |
+| **Dial a TLS-secured BBS & configure TLS certificate verification** | `ATDTS host:992`, `AT$TLS=0\|1`, `AT$TLSVFY=0\|1` |
 | **Enable/disable classic `AT` auto-baud & Legacy Serial PnP ID** | `AT$ABAUD=0\|1` / `AT$PNP=0\|1` |
 | **Windows 95/98 & OS/2 Warp data-modem class queries** | `AT+FCLASS=?`, `AT+FCLASS=0`, `AT#CLS=?`, `AT+GCI?` |
 | **Preview handshake sounds as `.wav` files on your PC** | Run `make wav` in the project folder |

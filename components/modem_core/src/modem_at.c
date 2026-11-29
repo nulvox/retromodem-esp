@@ -128,6 +128,9 @@ void modem_profile_load_factory(modem_profile_t *prof)
     prof->eu_call_progress = false;
     prof->auto_baud        = false;             /* AT$ABAUD=0 */
     prof->pnp_enabled      = true;              /* AT$PNP=1 */
+    prof->tls_enabled      = false;             /* AT$TLS=0 */
+    prof->tls_verify       = false;             /* AT$TLSVFY=0 */
+    prof->port_mode        = MODEM_PORT_AUTO;   /* AT$PORT=AUTO */
     prof->listen_port      = 23;
     prof->dte_baud         = 115200;
 
@@ -246,6 +249,16 @@ const char *modem_modulation_name(modem_modulation_t mod)
     }
 }
 
+const char *modem_port_name(modem_port_t port)
+{
+    switch (port) {
+    case MODEM_PORT_RS232: return "RS232";
+    case MODEM_PORT_USB:   return "USB";
+    case MODEM_PORT_AUTO:
+    default:               return "AUTO";
+    }
+}
+
 void modem_at_emit_result(modem_at_t *at, modem_result_t res, uint32_t connect_bps)
 {
     if (!at || res == MODEM_RES_NONE || at->active.quiet_mode) {
@@ -319,9 +332,34 @@ static uint32_t parse_uint(const char **p, uint32_t default_val, bool *had_digit
     return found ? val : default_val;
 }
 
-static void parse_host_and_port(const char *raw_target, char *host_out, size_t host_max, uint16_t *port_out)
+static bool is_phonebook_slot_token(const char *s)
 {
-    *port_out = 23;
+    if (!s || (s[0] != 'S' && s[0] != 's')) {
+        return false;
+    }
+    const char *q = s + 1;
+    if (*q == '=') {
+        q++;
+    }
+    if (!isdigit((unsigned char)*q)) {
+        return false;
+    }
+    while (isdigit((unsigned char)*q)) {
+        q++;
+    }
+    while (*q == ' ' || *q == ';') {
+        q++;
+    }
+    return (*q == '\0');
+}
+
+static void parse_host_and_port(const char *raw_target,
+                                char *host_out,
+                                size_t host_max,
+                                uint16_t *port_out,
+                                bool default_tls)
+{
+    *port_out = default_tls ? 992 : 23;
     if (!raw_target || !host_out || host_max == 0) {
         return;
     }
@@ -361,7 +399,7 @@ static void dump_active_configuration(modem_at_t *at)
     at_tx_crlf(at);
 
     snprintf(line, sizeof(line),
-             "E%u Q%u V%u X%u L%u M%u &C%u &D%u &K%u &S%u $NET=%u $LISTEN=%u $BAUD=%u",
+             "E%u Q%u V%u X%u L%u M%u &C%u &D%u &K%u &S%u $NET=%u $LISTEN=%u $BAUD=%u $PORT=%s $TLS=%u $TLSVFY=%u",
              at->active.echo_enabled ? 1u : 0u,
              at->active.quiet_mode ? 1u : 0u,
              at->active.verbose_mode ? 1u : 0u,
@@ -374,7 +412,10 @@ static void dump_active_configuration(modem_at_t *at)
              (unsigned)at->active.dsr_mode,
              at->active.telnet_mode ? 1u : 0u,
              (unsigned)at->active.listen_port,
-             (unsigned)at->active.dte_baud);
+             (unsigned)at->active.dte_baud,
+             modem_port_name(at->active.port_mode),
+             at->active.tls_enabled ? 1u : 0u,
+             at->active.tls_verify ? 1u : 0u);
     at_tx_str(at, line);
     at_tx_crlf(at);
 
@@ -459,44 +500,51 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
             }
             break;
 
-        case 'D': { /* ATD[T|P|R|S<n>]<target> */
+        case 'D': { /* ATD[T|P|R|S][S<n>]<target> */
             bool pulse = false;
             bool raw_override = false;
+            bool tls_override = false;
             const char *target = NULL;
 
             while (*p == ' ' || *p == 'T' || *p == 't' || *p == 'P' || *p == 'p' ||
-                   *p == 'R' || *p == 'r') {
+                   *p == 'R' || *p == 'r' || *p == 'S' || *p == 's') {
                 char mod = (char)toupper((unsigned char)*p);
+                if (mod == 'S' && is_phonebook_slot_token(p)) {
+                    break;
+                }
                 if (mod == 'P') pulse = true;
                 if (mod == 'R') raw_override = true;
+                if (mod == 'S') tls_override = true;
                 p++;
             }
 
-            if (toupper((unsigned char)*p) == 'S' || (*p == '=' && isdigit((unsigned char)p[1]))) {
+            if (is_phonebook_slot_token(p) || (*p == '=' && isdigit((unsigned char)p[1]))) {
+                if (toupper((unsigned char)*p) == 'S') p++;
                 if (*p == '=') p++;
-                else p++;
                 uint32_t slot = parse_uint(&p, 0, &had_digits);
                 if (!had_digits || slot >= MODEM_PHONEBOOK_SLOTS || at->phonebook[slot][0] == '\0') {
                     modem_at_emit_result(at, MODEM_RES_ERROR, 0);
                     return MODEM_RES_ERROR;
                 }
                 target = at->phonebook[slot];
+                p += strlen(p);
             } else {
                 target = p;
                 /* Dial consumes remainder of command line */
                 p += strlen(p);
             }
 
+            bool use_tls = tls_override || at->active.tls_enabled;
             char host[96];
-            uint16_t port = 23;
-            parse_host_and_port(target, host, sizeof(host), &port);
+            uint16_t port = use_tls ? 992 : 23;
+            parse_host_and_port(target, host, sizeof(host), &port, use_tls);
             if (host[0] == '\0') {
                 modem_at_emit_result(at, MODEM_RES_ERROR, 0);
                 return MODEM_RES_ERROR;
             }
 
             if (at->cb.on_dial) {
-                if (at->cb.on_dial(at->user_ctx, host, port, pulse, raw_override)) {
+                if (at->cb.on_dial(at->user_ctx, host, port, pulse, raw_override, use_tls)) {
                     return MODEM_RES_NONE; /* Async call progress + handshake started */
                 } else {
                     modem_at_emit_result(at, MODEM_RES_NO_CARRIER, 0);
@@ -525,6 +573,9 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                 at->cb.on_hangup(at->user_ctx, val == 1);
             }
             at->state = MODEM_STATE_COMMAND;
+            if (val == 0 && at->active.port_mode == MODEM_PORT_AUTO) {
+                at->locked_port = MODEM_PORT_AUTO;
+            }
             break;
 
         case 'I': { /* ATI0..ATI7 */
@@ -683,6 +734,7 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
             baud_change_pending = true;
             pending_dte_baud = at->active.dte_baud;
             at->state = MODEM_STATE_COMMAND;
+            at->locked_port = at->active.port_mode;
             break;
 
         case '&': { /* Ampersand Extended Commands */
@@ -717,6 +769,7 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                 }
                 baud_change_pending = true;
                 pending_dte_baud = at->active.dte_baud;
+                at->locked_port = at->active.port_mode;
                 break;
 
             case 'K': /* AT&K0, AT&K3, AT&K4 */
@@ -959,6 +1012,57 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                     return MODEM_RES_ERROR;
                 }
                 at->active.pnp_enabled = (val == 1);
+            } else if (ascii_strncasecmp(p, "TLS?", 4) == 0) {
+                p += 4;
+                at_tx_crlf(at);
+                at_tx_str(at, at->active.tls_enabled ? "1" : "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "TLS=", 4) == 0) {
+                p += 4;
+                val = parse_uint(&p, 0, &had_digits);
+                if (!had_digits || val > 1) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+                at->active.tls_enabled = (val == 1);
+            } else if (ascii_strncasecmp(p, "TLSVFY?", 7) == 0) {
+                p += 7;
+                at_tx_crlf(at);
+                at_tx_str(at, at->active.tls_verify ? "1" : "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "TLSVFY=", 7) == 0) {
+                p += 7;
+                val = parse_uint(&p, 0, &had_digits);
+                if (!had_digits || val > 1) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+                at->active.tls_verify = (val == 1);
+            } else if (ascii_strncasecmp(p, "PORT?", 5) == 0) {
+                p += 5;
+                at_tx_crlf(at);
+                at_tx_str(at, modem_port_name(at->active.port_mode));
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "PORT=", 5) == 0) {
+                p += 5;
+                if (ascii_strncasecmp(p, "AUTO", 4) == 0) {
+                    p += 4;
+                    at->active.port_mode = MODEM_PORT_AUTO;
+                    if (at->state == MODEM_STATE_COMMAND) {
+                        at->locked_port = MODEM_PORT_AUTO;
+                    }
+                } else if (ascii_strncasecmp(p, "RS232", 5) == 0) {
+                    p += 5;
+                    at->active.port_mode = MODEM_PORT_RS232;
+                    at->locked_port      = MODEM_PORT_RS232;
+                } else if (ascii_strncasecmp(p, "USB", 3) == 0) {
+                    p += 3;
+                    at->active.port_mode = MODEM_PORT_USB;
+                    at->locked_port      = MODEM_PORT_USB;
+                } else {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
             } else {
                 modem_at_emit_result(at, MODEM_RES_ERROR, 0);
                 return MODEM_RES_ERROR;

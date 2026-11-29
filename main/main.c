@@ -1,13 +1,16 @@
 /*
  * ESP32-S3 Retro Modem — Thin Hardware Bootstrap & Dual-Core FreeRTOS Adapter
  *
- * Core 0: Polls ESP32-S3 UART1 & GPIO pins (DTR/RTS) and drives DCE outputs
- *         (CTS/DCD/DSR/RI) + 8 Front-Panel LEDs via `modem_session_t`.
+ * Core 0: Polls ESP32-S3 UART1 (DB9 RS-232) + Native USB OTG CDC-ACM (GPIO19/20),
+ *         monitors DTR/RTS (physical & virtual USB CDC), drives DCE outputs
+ *         (CTS/DCD/DSR/RI + USB CDC_NOTIF_SERIAL_STATE), 8 Front-Panel LEDs,
+ *         and non-blocking 10 Hz 128x64 I2C OLED status dashboard via `modem_session_t`.
  * Core 1: 24 kHz 16-bit I2S DMA Real-Time ITU-T / Bell DSP Audio Synthesizer.
  */
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/param.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,6 +21,19 @@
 #include "driver/i2s_std.h"
 #include "soc/i2s_struct.h"
 #include "soc/soc.h"
+#include "soc/periph_defs.h"
+#include "soc/usb_struct.h"
+#include "soc/usb_reg.h"
+#include "esp_intr_alloc.h"
+#include "esp_rom_sys.h"
+#include "esp_rom_uart.h"
+#include "esp_rom_caps.h"
+#include "esp32s3/rom/usb/usb_dc.h"
+#include "esp32s3/rom/usb/cdc_acm.h"
+#include "esp32s3/rom/usb/usb_cdc.h"
+#include "esp32s3/rom/usb/usb_device.h"
+#include "esp32s3/rom/usb/usb_os_glue.h"
+#include "esp32s3/rom/usb/chip_usb_dw_wrapper.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -30,11 +46,14 @@
 #include "modem_types.h"
 #include "modem_dsp.h"
 #include "modem_session.h"
+#include "modem_oled.h"
 
 static const char *TAG = "retromodem";
 
 #define RS232_UART_NUM          UART_NUM_1
 #define I2S_DMA_BLOCK_SAMPLES   256
+#define USB_CDC_WORK_MEM_SIZE   640
+#define OLED_PAGE_STEP_US       (MODEM_OLED_REFRESH_US / MODEM_OLED_PAGES)
 
 /*
  * Detect Espressif's QEMU emulator (`-machine esp32s3`):
@@ -67,14 +86,225 @@ typedef struct {
     bool                    wifi_ready;
     uint32_t                wifi_backoff_sec;
     uint64_t                wifi_retry_at_us;
+
     i2c_master_bus_handle_t i2c_bus;
     i2c_master_dev_handle_t dip_dev;
     bool                    dip_present;
+    i2c_master_dev_handle_t oled_dev;
+    bool                    oled_present;
+    modem_oled_ctrl_t       oled_ctrl;
+    modem_oled_fb_t         oled_fb;
+    modem_oled_fb_t         oled_prev_fb;
+    bool                    oled_force_full;
+    uint8_t                 oled_next_page;
+    uint64_t                oled_next_step_us;
+
+    cdc_acm_device         *usb_cdc_dev;
+    intr_handle_t           usb_intr_handle;
+    bool                    usb_ready;
+    volatile uint8_t        usb_line_state;
+
     volatile uint64_t       autobaud_fall_us;
     volatile uint32_t       autobaud_pulse_us;
 } esp32_modem_hw_t;
 
 static esp32_modem_hw_t g_hw;
+static uint8_t          g_usb_cdc_mem[USB_CDC_WORK_MEM_SIZE];
+static portMUX_TYPE     g_usb_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* =========================================================================
+ * Native USB OTG CDC-ACM Driver (TinyUSB CDC-ACM Compatible Interface)
+ * ========================================================================= */
+
+typedef struct {
+    bool external_phy;
+} tinyusb_config_t;
+
+typedef struct {
+    uint8_t cdc_port;
+} tinyusb_config_cdcacm_t;
+
+static void usb_osglue_dis_int(void)
+{
+    portENTER_CRITICAL_SAFE(&g_usb_lock);
+}
+
+static void usb_osglue_ena_int(void)
+{
+    portEXIT_CRITICAL_SAFE(&g_usb_lock);
+}
+
+static int usb_osglue_wait_proc(int delay_us)
+{
+    if (delay_us <= 0) {
+        if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && xPortCanYield()) {
+            vPortYield();
+        }
+        return 1;
+    }
+    if (delay_us < (portTICK_PERIOD_MS * 1000) ||
+        xTaskGetSchedulerState() != taskSCHEDULER_RUNNING ||
+        !xPortCanYield()) {
+        esp_rom_delay_us((uint32_t)delay_us);
+        return delay_us;
+    }
+    int ticks = MAX(delay_us / (portTICK_PERIOD_MS * 1000), 1);
+    vTaskDelay((TickType_t)ticks);
+    return ticks * portTICK_PERIOD_MS * 1000;
+}
+
+static void usb_cdc_acm_evt_cb(cdc_acm_device *dev, int status)
+{
+    if (status == USB_DC_RESET || status == USB_DC_DISCONNECTED) {
+        g_hw.usb_line_state = 0;
+    } else if (status == ACM_STATUS_LINESTATE_CHANGED) {
+        uint32_t dtr = 0;
+        uint32_t rts = 0;
+        (void)cdc_acm_line_ctrl_get(dev, LINE_CTRL_DTR, &dtr);
+        (void)cdc_acm_line_ctrl_get(dev, LINE_CTRL_RTS, &rts);
+        g_hw.usb_line_state = (uint8_t)((dtr ? 0x01u : 0u) | (rts ? 0x02u : 0u));
+    }
+}
+
+static void usb_dwc_isr_handler(void *arg)
+{
+    (void)arg;
+    usb_dc_check_poll_for_interrupts();
+}
+
+static esp_err_t tinyusb_driver_install(const tinyusb_config_t *cfg)
+{
+    (void)cfg;
+    if (is_running_in_qemu()) {
+        /* QEMU esp32s3 does not map DWC2 USB0 MMIO at 0x60080000 */
+        return ESP_OK;
+    }
+    usb_dev_deinit();
+    usb_dw_ctrl_deinit();
+    uart_acm_dev = NULL;
+
+    rom_usb_osglue.int_dis_proc = usb_osglue_dis_int;
+    rom_usb_osglue.int_ena_proc = usb_osglue_ena_int;
+    rom_usb_osglue.wait_proc    = usb_osglue_wait_proc;
+
+    esp_err_t err = esp_intr_alloc(ETS_USB_INTR_SOURCE,
+                                   ESP_INTR_FLAG_INTRDISABLED,
+                                   usb_dwc_isr_handler,
+                                   NULL,
+                                   &g_hw.usb_intr_handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    g_hw.usb_cdc_dev = cdc_acm_init(g_usb_cdc_mem, sizeof(g_usb_cdc_mem));
+    if (!g_hw.usb_cdc_dev) {
+        esp_intr_free(g_hw.usb_intr_handle);
+        g_hw.usb_intr_handle = NULL;
+        return ESP_FAIL;
+    }
+    usb_dc_check_poll_for_interrupts();
+    return ESP_OK;
+}
+
+static esp_err_t tusb_cdc_acm_init(const tinyusb_config_cdcacm_t *cfg)
+{
+    (void)cfg;
+    if (!g_hw.usb_cdc_dev) {
+        return ESP_OK;
+    }
+    cdc_acm_irq_callback_set(g_hw.usb_cdc_dev, usb_cdc_acm_evt_cb);
+    cdc_acm_irq_state_enable(g_hw.usb_cdc_dev);
+    cdc_acm_irq_rx_enable(g_hw.usb_cdc_dev);
+
+    USB0.gahbcfg |= USB_GLBLLNTRMSK_M;
+    esp_intr_enable(g_hw.usb_intr_handle);
+    g_hw.usb_ready = true;
+    ESP_LOGI(TAG, "USB OTG CDC-ACM initialized on GPIO%d (D-) / GPIO%d (D+)",
+             MODEM_PIN_USB_DM, MODEM_PIN_USB_DP);
+    return ESP_OK;
+}
+
+static uint8_t tud_cdc_n_get_line_state(uint8_t itf)
+{
+    (void)itf;
+    if (!g_hw.usb_ready || !g_hw.usb_cdc_dev) {
+        return 0;
+    }
+    uint32_t dtr = 0;
+    uint32_t rts = 0;
+    portENTER_CRITICAL(&g_usb_lock);
+    (void)cdc_acm_line_ctrl_get(g_hw.usb_cdc_dev, LINE_CTRL_DTR, &dtr);
+    (void)cdc_acm_line_ctrl_get(g_hw.usb_cdc_dev, LINE_CTRL_RTS, &rts);
+    portEXIT_CRITICAL(&g_usb_lock);
+    uint8_t state = (uint8_t)((dtr ? 0x01u : 0u) | (rts ? 0x02u : 0u));
+    g_hw.usb_line_state = state;
+    return state;
+}
+
+static int usb_cdc_read_bytes(uint8_t *buf, size_t max_len)
+{
+    if (!g_hw.usb_ready || !g_hw.usb_cdc_dev || !buf || max_len == 0) {
+        return 0;
+    }
+    int avail = cdc_acm_rx_fifo_cnt(g_hw.usb_cdc_dev);
+    if (avail <= 0) {
+        return 0;
+    }
+    portENTER_CRITICAL(&g_usb_lock);
+    int n = cdc_acm_fifo_read(g_hw.usb_cdc_dev, buf, (int)max_len);
+    portEXIT_CRITICAL(&g_usb_lock);
+    return (n > 0) ? n : 0;
+}
+
+static void usb_cdc_write_bytes(const uint8_t *data, size_t len)
+{
+    if (!g_hw.usb_ready || !g_hw.usb_cdc_dev || !data || len == 0) {
+        return;
+    }
+    /* Only transmit when USB host has enumerated and configured the CDC interface */
+    if (*(const uint32_t *)g_hw.usb_cdc_dev != USB_DC_CONFIGURED) {
+        return;
+    }
+    size_t offset = 0;
+    while (offset < len) {
+        size_t chunk = MIN(len - offset, (size_t)ACM_BYTES_PER_TX);
+        portENTER_CRITICAL(&g_usb_lock);
+        int sent = cdc_acm_fifo_fill(g_hw.usb_cdc_dev, data + offset, (int)chunk);
+        portEXIT_CRITICAL(&g_usb_lock);
+        if (sent <= 0) {
+            break;
+        }
+        offset += (size_t)sent;
+    }
+}
+
+static void hal_usb_serial_state(void *ctx, uint16_t serial_state_bitmap)
+{
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)ctx;
+    uint8_t notif_pkt[10];
+    (void)modem_format_usb_cdc_serial_state_notif(serial_state_bitmap, notif_pkt);
+
+    if (!hw || !hw->usb_ready || !hw->usb_cdc_dev) {
+        return;
+    }
+    if (*(const uint32_t *)hw->usb_cdc_dev != USB_DC_CONFIGURED) {
+        return;
+    }
+    /*
+     * Update the ROM CDC-ACM device's `serial_state` byte (offset 92) with the full
+     * DCD | DSR | RI bitmask and trigger CDC_NOTIF_SERIAL_STATE (0x20) via LINE_CTRL_DSR.
+     */
+    portENTER_CRITICAL(&g_usb_lock);
+    ((uint8_t *)hw->usb_cdc_dev)[92] = (uint8_t)(serial_state_bitmap & 0xFFu);
+    (void)cdc_acm_line_ctrl_set(hw->usb_cdc_dev,
+                                LINE_CTRL_DSR,
+                                (serial_state_bitmap & MODEM_USB_SERIAL_STATE_DSR) ? 1u : 0u);
+    portEXIT_CRITICAL(&g_usb_lock);
+}
+
+/* =========================================================================
+ * RS-232 UART1, Auto-Baud Edge ISR & GPIO Control Lines
+ * ========================================================================= */
 
 static void IRAM_ATTR rxd_autobaud_isr_handler(void *arg)
 {
@@ -178,10 +408,15 @@ static void hw_uart_init(uint32_t baud_rate)
 
 /* --- Session HAL Callbacks --- */
 
-static void hal_serial_tx(void *ctx, const uint8_t *data, size_t len)
+static void hal_serial_tx_port(void *ctx, modem_port_t port, const uint8_t *data, size_t len)
 {
     (void)ctx;
-    uart_write_bytes(RS232_UART_NUM, (const char *)data, len);
+    if (port == MODEM_PORT_RS232 || port == MODEM_PORT_AUTO) {
+        uart_write_bytes(RS232_UART_NUM, (const char *)data, len);
+    }
+    if (port == MODEM_PORT_USB || port == MODEM_PORT_AUTO) {
+        usb_cdc_write_bytes(data, len);
+    }
 }
 
 static void hal_set_dte_baud(void *ctx, uint32_t new_baud)
@@ -194,7 +429,67 @@ static void hal_set_dte_baud(void *ctx, uint32_t new_baud)
     (void)uart_set_baudrate(RS232_UART_NUM, new_baud);
 }
 
-static void hw_i2c_dip_init(esp32_modem_hw_t *hw)
+/* =========================================================================
+ * I2C Bus: PCF8574 DIP Switch Bank (0x20) & 128x64 OLED Display (0x3C)
+ * ========================================================================= */
+
+static void hw_oled_flush_page(esp32_modem_hw_t *hw, uint8_t page)
+{
+    if (!hw || !hw->oled_present || !hw->oled_dev || page >= MODEM_OLED_PAGES) {
+        return;
+    }
+    uint8_t cmd_pkt[4];
+    uint8_t data_pkt[1 + MODEM_OLED_WIDTH];
+    size_t cmd_len  = modem_oled_build_page_cmd(hw->oled_ctrl, page, cmd_pkt);
+    size_t data_len = modem_oled_build_page_data(&hw->oled_fb, page, data_pkt);
+    if (cmd_len > 0 && data_len > 0) {
+        if (i2c_master_transmit(hw->oled_dev, cmd_pkt, cmd_len, 20) == ESP_OK) {
+            (void)i2c_master_transmit(hw->oled_dev, data_pkt, data_len, 20);
+        }
+    }
+}
+
+static void hw_oled_step(esp32_modem_hw_t *hw, uint64_t now_us)
+{
+    if (!hw || !hw->oled_present || !hw->oled_dev) {
+        return;
+    }
+    if (now_us < hw->oled_next_step_us) {
+        return;
+    }
+    hw->oled_next_step_us = now_us + OLED_PAGE_STEP_US;
+
+    if (hw->oled_next_page == 0) {
+        if (hw->session.wifi_connected && hw->wifi_ready) {
+            wifi_ap_record_t ap_info;
+            if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                hw->session.wifi_rssi_dbm = ap_info.rssi;
+            }
+        }
+        modem_oled_status_t st;
+        modem_oled_from_session(&hw->session, now_us, &st);
+        modem_oled_render_frame(&hw->oled_fb, &st);
+    }
+
+    uint8_t page = hw->oled_next_page;
+    size_t page_off = (size_t)page * MODEM_OLED_WIDTH;
+    if (hw->oled_force_full ||
+        memcmp(&hw->oled_fb.pixels[page_off],
+               &hw->oled_prev_fb.pixels[page_off],
+               MODEM_OLED_WIDTH) != 0) {
+        hw_oled_flush_page(hw, page);
+        memcpy(&hw->oled_prev_fb.pixels[page_off],
+               &hw->oled_fb.pixels[page_off],
+               MODEM_OLED_WIDTH);
+    }
+
+    hw->oled_next_page = (uint8_t)((page + 1u) % MODEM_OLED_PAGES);
+    if (hw->oled_next_page == 0) {
+        hw->oled_force_full = false;
+    }
+}
+
+static void hw_i2c_init(esp32_modem_hw_t *hw)
 {
     i2c_master_bus_config_t bus_cfg = {
         .i2c_port          = I2C_NUM_0,
@@ -207,16 +502,48 @@ static void hw_i2c_dip_init(esp32_modem_hw_t *hw)
     if (i2c_new_master_bus(&bus_cfg, &hw->i2c_bus) != ESP_OK) {
         return;
     }
+
+    /* 1. Probe optional PCF8574 8-position DIP switch expander at 0x20 */
     if (i2c_master_probe(hw->i2c_bus, MODEM_DIP_PCF8574_ADDR, 25) == ESP_OK) {
-        i2c_device_config_t dev_cfg = {
+        i2c_device_config_t dip_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address  = MODEM_DIP_PCF8574_ADDR,
             .scl_speed_hz    = 100000,
         };
-        if (i2c_master_bus_add_device(hw->i2c_bus, &dev_cfg, &hw->dip_dev) == ESP_OK) {
+        if (i2c_master_bus_add_device(hw->i2c_bus, &dip_cfg, &hw->dip_dev) == ESP_OK) {
             hw->dip_present = true;
             ESP_LOGI(TAG, "PCF8574 8-position DIP switch bank detected at I2C 0x%02X",
                      MODEM_DIP_PCF8574_ADDR);
+        }
+    }
+
+    /* 2. Probe optional 128x64 I2C OLED display (SSD1306 / SH1106) at 0x3C (400 kHz) */
+    if (i2c_master_probe(hw->i2c_bus, MODEM_OLED_I2C_ADDR, 25) == ESP_OK) {
+        i2c_device_config_t oled_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address  = MODEM_OLED_I2C_ADDR,
+            .scl_speed_hz    = 400000,
+        };
+        if (i2c_master_bus_add_device(hw->i2c_bus, &oled_cfg, &hw->oled_dev) == ESP_OK) {
+            /* Auto-detect SH1106 vs SSD1306 via status register lower bits */
+            uint8_t status_reg = 0;
+            hw->oled_ctrl = MODEM_OLED_CTRL_SSD1306;
+            if (i2c_master_receive(hw->oled_dev, &status_reg, 1, 20) == ESP_OK &&
+                (status_reg & 0x07u) == 0x02u) {
+                hw->oled_ctrl = MODEM_OLED_CTRL_SH1106;
+            }
+
+            uint8_t init_pkt[32];
+            size_t init_len = modem_oled_build_init_packet(hw->oled_ctrl, init_pkt, sizeof(init_pkt));
+            if (init_len > 0 &&
+                i2c_master_transmit(hw->oled_dev, init_pkt, init_len, 50) == ESP_OK) {
+                hw->oled_present    = true;
+                hw->oled_force_full = true;
+                hw->oled_next_page  = 0;
+                ESP_LOGI(TAG, "128x64 I2C OLED (%s) initialized at 0x%02X @ 400 kHz",
+                         (hw->oled_ctrl == MODEM_OLED_CTRL_SH1106) ? "SH1106" : "SSD1306",
+                         MODEM_OLED_I2C_ADDR);
+            }
         }
     }
 }
@@ -505,7 +832,7 @@ static void dsp_audio_task(void *arg)
     }
 }
 
-/* --- Core 0: Session & Hardware Pin Loop --- */
+/* --- Core 0: Session, Dual-Host Serial Mux, 10 Hz OLED & Hardware Pin Loop --- */
 
 static void protocol_io_task(void *arg)
 {
@@ -516,8 +843,11 @@ static void protocol_io_task(void *arg)
 
     while (1) {
         uint64_t now_us = (uint64_t)esp_timer_get_time();
-        bool dtr_active = (gpio_get_level(MODEM_PIN_RS232_DTR_IN) == 0);
-        bool rts_active = (gpio_get_level(MODEM_PIN_RS232_RTS_IN) == 0);
+        bool rs232_dtr  = (gpio_get_level(MODEM_PIN_RS232_DTR_IN) == 0);
+        bool rs232_rts  = (gpio_get_level(MODEM_PIN_RS232_RTS_IN) == 0);
+        uint8_t usb_ls  = tud_cdc_n_get_line_state(0);
+        bool usb_dtr    = (usb_ls & 0x01u) != 0;
+        bool usb_rts    = (usb_ls & 0x02u) != 0;
 
         /* Check measured start-bit pulse width from GPIO18 ISR when AT$ABAUD=1 is active */
         uint32_t pulse_us = hw->autobaud_pulse_us;
@@ -535,13 +865,29 @@ static void protocol_io_task(void *arg)
             }
         }
 
+        /* 1. Poll DB9 RS-232 UART1 */
         int nread = uart_read_bytes(RS232_UART_NUM, rx_buf, sizeof(rx_buf), 0);
         if (nread > 0) {
-            modem_session_receive_serial(&hw->session, rx_buf, (size_t)nread, now_us);
+            modem_session_receive_port(&hw->session, MODEM_PORT_RS232, rx_buf, (size_t)nread, now_us);
         }
 
-        modem_session_step(&hw->session, now_us, dtr_active, rts_active, hw->audio_seq_done);
+        /* 2. Poll Native USB-C CDC-ACM */
+        int usb_nread = usb_cdc_read_bytes(rx_buf, sizeof(rx_buf));
+        if (usb_nread > 0) {
+            modem_session_receive_port(&hw->session, MODEM_PORT_USB, rx_buf, (size_t)usb_nread, now_us);
+        }
+
+        /* 3. Step session state machine, apply physical DCE/LED pins, and step 10 Hz OLED */
+        modem_session_step_ports(&hw->session,
+                                 now_us,
+                                 rs232_dtr,
+                                 rs232_rts,
+                                 usb_dtr,
+                                 usb_rts,
+                                 hw->audio_seq_done);
         hw_apply_lines(&hw->session.hw_lines);
+        hw_oled_step(hw, now_us);
+
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
@@ -559,7 +905,9 @@ void app_main(void)
     g_hw.fsk_byte_q  = xQueueCreate(MODEM_DSP_FSK_FIFO_SIZE, sizeof(fsk_byte_msg_t));
 
     modem_session_hal_t hal = {
-        .serial_tx         = hal_serial_tx,
+        .serial_tx         = NULL,
+        .serial_tx_port    = hal_serial_tx_port,
+        .usb_serial_state  = hal_usb_serial_state,
         .audio_cmd         = hal_audio_cmd,
         .fsk_push_byte     = hal_fsk_push_byte,
         .save_profile      = hal_save_profile,
@@ -572,11 +920,12 @@ void app_main(void)
     modem_session_init(&g_hw.session, &hal, &g_hw);
     if (hal_load_profile(&g_hw, 0, &g_hw.session.at.stored[0])) {
         g_hw.session.at.active = g_hw.session.at.stored[0];
+        g_hw.session.at.locked_port = g_hw.session.at.active.port_mode;
     }
     (void)hal_load_profile(&g_hw, 1, &g_hw.session.at.stored[1]);
     hal_load_all_phonebook(&g_hw.session.at);
 
-    hw_i2c_dip_init(&g_hw);
+    hw_i2c_init(&g_hw);
     uint8_t dip_mask = 0;
     if (hal_read_dip_switches(&g_hw, &dip_mask)) {
         modem_apply_dip_switches(&g_hw.session.at.active, dip_mask);
@@ -589,6 +938,12 @@ void app_main(void)
 
     hw_gpio_init();
     hw_uart_init(g_hw.session.at.active.dte_baud);
+
+    const tinyusb_config_t tusb_cfg = { .external_phy = false };
+    if (tinyusb_driver_install(&tusb_cfg) == ESP_OK) {
+        const tinyusb_config_cdcacm_t acm_cfg = { .cdc_port = 0 };
+        (void)tusb_cdc_acm_init(&acm_cfg);
+    }
 
     xTaskCreatePinnedToCore(dsp_audio_task, "dsp_audio", 6144, &g_hw, 18, NULL, 1);
     xTaskCreatePinnedToCore(protocol_io_task, "proto_io", 8192, &g_hw, 10, NULL, 0);

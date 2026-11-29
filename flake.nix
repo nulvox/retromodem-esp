@@ -31,15 +31,16 @@
             buildInputs = [
               pkgs.spandsp
               pkgs.libtiff
+              pkgs.mbedtls
             ];
 
             buildPhase = ''
               runHook preBuild
-              $CC -std=c11 -Wall -Wextra -Werror -O2 -DHAVE_SPANDSP=1 \
+              $CC -std=c11 -Wall -Wextra -Werror -O2 -DHAVE_SPANDSP=1 -DHAVE_MBEDTLS=1 \
                 -Icomponents/modem_core/include \
                 components/modem_core/src/*.c \
                 tests/test_modem_core.c \
-                -lspandsp -lm -o test_modem_core
+                -lspandsp -lmbedtls -lmbedx509 -lmbedcrypto -lm -o test_modem_core
 
               $CC -std=c11 -Wall -Wextra -Werror -O2 \
                 -Icomponents/modem_core/include \
@@ -213,6 +214,7 @@
               pkgs.gnumake
               pkgs.spandsp
               pkgs.libtiff
+              pkgs.mbedtls
               pkgs.pkg-config
               pkgs.picocom
               pkgs.python3
@@ -237,6 +239,7 @@
               pkgs.gnumake
               pkgs.spandsp
               pkgs.libtiff
+              pkgs.mbedtls
               pkgs.pkg-config
             ];
           };

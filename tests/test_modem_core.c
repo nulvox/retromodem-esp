@@ -74,8 +74,18 @@
 #include "modem_pacer.h"
 #include "modem_at.h"
 #include "modem_session.h"
+#include "modem_oled.h"
+#include "modem_tls.h"
+
+#if defined(HAVE_MBEDTLS)
+#include "mbedtls/pk.h"
+#if MBEDTLS_VERSION_MAJOR >= 3
+#include "psa/crypto.h"
+#endif
+#endif
 
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -1117,6 +1127,7 @@ typedef struct {
     uint16_t dial_port;
     bool     dial_pulse;
     bool     dial_raw;
+    bool     dial_tls;
     bool     dial_should_fail;
     bool     answer_should_succeed;
     bool     hangup_called;
@@ -1148,7 +1159,7 @@ static void harness_emit_tx(void *ctx, const char *data, size_t len)
     }
 }
 
-static bool harness_on_dial(void *ctx, const char *host, uint16_t port, bool pulse, bool raw)
+static bool harness_on_dial(void *ctx, const char *host, uint16_t port, bool pulse, bool raw, bool tls)
 {
     at_harness_t *h = (at_harness_t *)ctx;
     if (h->dial_should_fail) {
@@ -1158,6 +1169,7 @@ static bool harness_on_dial(void *ctx, const char *host, uint16_t port, bool pul
     h->dial_port  = port;
     h->dial_pulse = pulse;
     h->dial_raw   = raw;
+    h->dial_tls   = tls;
     return true;
 }
 
@@ -1580,6 +1592,60 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     h.dip_present = false;
     REQUIRE(modem_at_execute_line(&at, "AT&F") == MODEM_RES_OK);
 
+    /* 11l. Issues #6 & #9: AT$PORT=AUTO|RS232|USB, AT$TLS=0|1, AT$TLSVFY=0|1, and ATDTS TLS Dialing */
+    REQUIRE(strcmp(modem_port_name(MODEM_PORT_AUTO), "AUTO") == 0);
+    REQUIRE(strcmp(modem_port_name(MODEM_PORT_RS232), "RS232") == 0);
+    REQUIRE(strcmp(modem_port_name(MODEM_PORT_USB), "USB") == 0);
+
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "AUTO") != NULL);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT=USB") == MODEM_RES_OK);
+    REQUIRE(at.active.port_mode == MODEM_PORT_USB && at.locked_port == MODEM_PORT_USB);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "USB") != NULL);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT=RS232") == MODEM_RES_OK);
+    REQUIRE(at.active.port_mode == MODEM_PORT_RS232 && at.locked_port == MODEM_PORT_RS232);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "RS232") != NULL);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$PORT=AUTO") == MODEM_RES_OK);
+    REQUIRE(at.active.port_mode == MODEM_PORT_AUTO && at.locked_port == MODEM_PORT_AUTO);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$TLS=1$TLSVFY=1") == MODEM_RES_OK);
+    REQUIRE(at.active.tls_enabled == true && at.active.tls_verify == true);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$TLS?$TLSVFY?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "1") != NULL);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$TLS=0$TLSVFY=0") == MODEM_RES_OK);
+    REQUIRE(at.active.tls_enabled == false && at.active.tls_verify == false);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$TLS?$TLSVFY?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "0") != NULL);
+
+    /* Verify ATDTS dial modifier S sets dial_tls=true and defaults port to 992 when omitted */
+    REQUIRE(modem_at_execute_line(&at, "ATDTS bbs.example.org") == MODEM_RES_NONE);
+    REQUIRE(strcmp(h.dial_host, "bbs.example.org") == 0);
+    REQUIRE(h.dial_port == 992);
+    REQUIRE(h.dial_tls == true);
+
+    /* Verify ATDTS with explicit port, IP address without space, and phonebook slot S0 */
+    REQUIRE(modem_at_execute_line(&at, "ATDTS127.0.0.1:9992") == MODEM_RES_NONE);
+    REQUIRE(strcmp(h.dial_host, "127.0.0.1") == 0);
+    REQUIRE(h.dial_port == 9992);
+    REQUIRE(h.dial_tls == true);
+
+    REQUIRE(modem_at_execute_line(&at, "AT&Z0=bbs.secure.org:992") == MODEM_RES_OK);
+    REQUIRE(modem_at_execute_line(&at, "ATDTS S0") == MODEM_RES_NONE);
+    REQUIRE(strcmp(h.dial_host, "bbs.secure.org") == 0);
+    REQUIRE(h.dial_port == 992);
+    REQUIRE(h.dial_tls == true);
+
     /* Exhaustive invalid parameter / syntax error checks */
     static const char *err_cmds[] = {
         "ATE2", "ATI9", "ATL9", "ATM9", "ATQ9", "ATS0", "ATS0=999",
@@ -1587,7 +1653,8 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
         "AT&W9", "AT&Z99=foo", "AT&Z0", "AT&Q", "AT+MS=INVALID",
         "AT+FCLASS=1", "AT+FCLASS=2", "AT+FCLASS=", "AT#CLS=8", "AT#CLS=", "AT#UNKNOWN",
         "AT+UNKNOWN", "AT$NET=9", "AT$LISTEN=0", "AT$BAUD=12345", "AT$BAUD=",
-        "AT$ABAUD=2", "AT$PNP=2", "AT$UNKNOWN", "AT%"
+        "AT$ABAUD=2", "AT$PNP=2", "AT$TLS=2", "AT$TLSVFY=2", "AT$PORT=INVALID",
+        "AT$UNKNOWN", "AT%"
     };
     for (size_t i = 0; i < sizeof(err_cmds) / sizeof(err_cmds[0]); i++) {
         REQUIRE(modem_at_execute_line(&at, err_cmds[i]) == MODEM_RES_ERROR);
@@ -2319,52 +2386,866 @@ static void test_13_real_tcp_socket_end_to_end_session(void)
     modem_session_shutdown(&m.sess);
 }
 
+/* =========================================================================
+ * 14. Dual-Host Multiplexer (USB-C CDC-ACM + DB9 RS-232) & Virtual Line States (Issue #6)
+ * ========================================================================= */
+typedef struct {
+    modem_session_t sess;
+    modem_dsp_t     dsp;
+    char            rs232_tx[2048];
+    size_t          rs232_tx_len;
+    char            usb_tx[2048];
+    size_t          usb_tx_len;
+    uint16_t        last_usb_serial_state;
+    unsigned        usb_serial_state_notifications;
+} mux_harness_t;
+
+static void mux_clear_tx(mux_harness_t *mh)
+{
+    mh->rs232_tx_len = 0;
+    mh->rs232_tx[0]  = '\0';
+    mh->usb_tx_len   = 0;
+    mh->usb_tx[0]    = '\0';
+}
+
+static void mux_hal_serial_tx_port(void *ctx, modem_port_t port, const uint8_t *data, size_t len)
+{
+    mux_harness_t *mh = (mux_harness_t *)ctx;
+    if ((port == MODEM_PORT_RS232 || port == MODEM_PORT_AUTO) &&
+        mh->rs232_tx_len + len < sizeof(mh->rs232_tx)) {
+        memcpy(&mh->rs232_tx[mh->rs232_tx_len], data, len);
+        mh->rs232_tx_len += len;
+        mh->rs232_tx[mh->rs232_tx_len] = '\0';
+    }
+    if ((port == MODEM_PORT_USB || port == MODEM_PORT_AUTO) &&
+        mh->usb_tx_len + len < sizeof(mh->usb_tx)) {
+        memcpy(&mh->usb_tx[mh->usb_tx_len], data, len);
+        mh->usb_tx_len += len;
+        mh->usb_tx[mh->usb_tx_len] = '\0';
+    }
+}
+
+static void mux_hal_usb_serial_state(void *ctx, uint16_t serial_state_bitmap)
+{
+    mux_harness_t *mh = (mux_harness_t *)ctx;
+    mh->last_usb_serial_state = serial_state_bitmap;
+    mh->usb_serial_state_notifications++;
+}
+
+static void mux_hal_audio_cmd(void *ctx, const audio_cmd_t *cmd)
+{
+    mux_harness_t *mh = (mux_harness_t *)ctx;
+    modem_dsp_apply_command(&mh->dsp, cmd);
+}
+
+static void mux_advance_until_audio_done(mux_harness_t *mh,
+                                         uint64_t *now_us,
+                                         bool rs232_dtr,
+                                         bool rs232_rts,
+                                         bool usb_dtr,
+                                         bool usb_rts)
+{
+    int16_t pcm[1200];
+    int guard = 0;
+    while (!modem_dsp_is_sequence_done(&mh->dsp) && guard < 500) {
+        modem_dsp_render(&mh->dsp, pcm, 1200);
+        *now_us += 50000ULL;
+        guard++;
+    }
+    modem_session_step_ports(&mh->sess, *now_us, rs232_dtr, rs232_rts, usb_dtr, usb_rts,
+                             modem_dsp_is_sequence_done(&mh->dsp));
+}
+
+static void test_14_dual_host_usb_rs232_mux_and_virtual_line_states(void)
+{
+    /* 14a. Verify 10-byte USB PSTN CDC_NOTIF_SERIAL_STATE (0x20) packet builder */
+    REQUIRE(modem_format_usb_cdc_serial_state_notif(0, NULL) == 0);
+    uint8_t notif[10];
+    uint16_t state_bits = MODEM_USB_SERIAL_STATE_DCD |
+                          MODEM_USB_SERIAL_STATE_DSR |
+                          MODEM_USB_SERIAL_STATE_RI;
+    REQUIRE(modem_format_usb_cdc_serial_state_notif(state_bits, notif) == 10);
+    REQUIRE(notif[0] == 0xA1);
+    REQUIRE(notif[1] == 0x20);
+    REQUIRE(notif[6] == 0x02 && notif[7] == 0x00);
+    REQUIRE(notif[8] == (uint8_t)state_bits && notif[9] == 0x00);
+
+    mux_harness_t mh;
+    memset(&mh, 0, sizeof(mh));
+    modem_dsp_init(&mh.dsp);
+
+    modem_session_hal_t hal = {
+        .serial_tx_port   = mux_hal_serial_tx_port,
+        .usb_serial_state = mux_hal_usb_serial_state,
+        .audio_cmd        = mux_hal_audio_cmd
+    };
+    modem_session_init(&mh.sess, &hal, &mh);
+    modem_session_receive_port(NULL, MODEM_PORT_USB, (const uint8_t *)"AT\r", 3, 0);
+    modem_session_step_ports(NULL, 0, true, true, true, true, true);
+
+    uint64_t now_us = 1000000ULL;
+    /* Initial step in &C1 &S0 -> DCD=0, DSR=1 */
+    modem_session_step_ports(&mh.sess, now_us, true, true, true, true, true);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_AUTO);
+    REQUIRE(mh.last_usb_serial_state == MODEM_USB_SERIAL_STATE_DSR);
+    REQUIRE(mh.usb_serial_state_notifications == 1);
+
+    /* Non-AT whitespace/noise on RS-232 must not lock the port */
+    modem_session_receive_port(&mh.sess, MODEM_PORT_RS232, (const uint8_t *)"  \r\n", 4, now_us);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_AUTO);
+
+    /* 14b. USB-C host sends first AT command ("ATI0\r") -> auto-locks to MODEM_PORT_USB */
+    mux_clear_tx(&mh);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_USB, (const uint8_t *)"A", 1, now_us);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_USB);
+    /* Interleaved characters from RS-232 while locked to USB must be rejected (zero cross-talk) */
+    modem_session_receive_port(&mh.sess, MODEM_PORT_RS232, (const uint8_t *)"TI3\r", 4, now_us);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_USB, (const uint8_t *)"TI0\r", 4, now_us);
+
+    REQUIRE(strstr(mh.usb_tx, "ESP32-S3 USRobotics/Hayes RetroModem 56000") != NULL);
+    REQUIRE(strstr(mh.usb_tx, "OK") != NULL);
+    REQUIRE(mh.rs232_tx_len == 0); /* Zero cross-talk to vintage RS-232 port! */
+
+    /* 14c. Dial a local TCP server from USB-C and verify virtual DCD/DSR/DTR over USB */
+    uint16_t bbs_port = 0;
+    int bbs_srv = create_local_tcp_server(&bbs_port);
+
+    mux_clear_tx(&mh);
+    char dial_cmd[64];
+    snprintf(dial_cmd, sizeof(dial_cmd), "ATS37=5&S1DT 127.0.0.1:%u\r", (unsigned)bbs_port);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_USB, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+
+    mux_advance_until_audio_done(&mh, &now_us, true, true, true, true);
+    struct sockaddr_in cli_addr;
+    socklen_t cli_len = sizeof(cli_addr);
+    int bbs_peer = accept(bbs_srv, (struct sockaddr *)&cli_addr, &cli_len);
+    REQUIRE(bbs_peer >= 0);
+
+    mux_advance_until_audio_done(&mh, &now_us, true, true, true, true);
+    mux_advance_until_audio_done(&mh, &now_us, true, true, true, true);
+
+    /* Call is now ONLINE on USB: virtual DCD and DSR must be asserted in CDC_NOTIF_SERIAL_STATE */
+    REQUIRE(mh.sess.at.state == MODEM_STATE_ONLINE);
+    REQUIRE(strstr(mh.usb_tx, "CONNECT 2400") != NULL);
+    REQUIRE(mh.rs232_tx_len == 0);
+    REQUIRE(mh.last_usb_serial_state == (MODEM_USB_SERIAL_STATE_DCD | MODEM_USB_SERIAL_STATE_DSR));
+
+    /* Dropping physical RS-232 DTR while locked to USB must NOT hang up the USB call! */
+    modem_session_step_ports(&mh.sess, now_us, false, false, true, true, true);
+    REQUIRE(mh.sess.at.state == MODEM_STATE_ONLINE);
+
+    /* Dropping virtual USB DTR (usb_dtr = false) under AT&D2 MUST hang up, emit NO CARRIER to USB,
+     * clear virtual DCD/DSR, and release locked_port back to MODEM_PORT_AUTO! */
+    mux_clear_tx(&mh);
+    modem_session_step_ports(&mh.sess, now_us, false, false, false, true, true);
+    REQUIRE(mh.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(strstr(mh.usb_tx, "NO CARRIER") != NULL);
+    REQUIRE(mh.rs232_tx_len == 0);
+    REQUIRE(mh.last_usb_serial_state == 0);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_AUTO);
+
+    close(bbs_peer);
+    close(bbs_srv);
+
+    /* 14d. Now that locked_port released back to AUTO, RS-232 host sends AT command -> locks to RS-232 */
+    mux_clear_tx(&mh);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_RS232, (const uint8_t *)"ATI1\r", 5, now_us);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_RS232);
+    REQUIRE(strstr(mh.rs232_tx, "C7A9") != NULL);
+    REQUIRE(mh.usb_tx_len == 0);
+
+    /* USB input is ignored while locked to RS-232; ATH0 on RS-232 releases back to AUTO */
+    modem_session_receive_port(&mh.sess, MODEM_PORT_USB, (const uint8_t *)"ATI0\r", 5, now_us);
+    REQUIRE(mh.usb_tx_len == 0);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_RS232, (const uint8_t *)"ATH0\r", 5, now_us);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_AUTO);
+
+    /* 14e. Incoming call in AUTO mode pulses virtual RI in CDC_NOTIF_SERIAL_STATE and emits RING to both ports */
+    uint16_t listen_port = 0;
+    REQUIRE(modem_session_bind_listener(&mh.sess, 0, &listen_port) == 0);
+    int caller_fd = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(caller_fd >= 0);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(listen_port);
+    REQUIRE(connect(caller_fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+
+    mux_clear_tx(&mh);
+    modem_session_step_ports(&mh.sess, now_us, true, true, true, true, true);
+    REQUIRE(mh.sess.at.state == MODEM_STATE_RINGING);
+    REQUIRE((mh.last_usb_serial_state & MODEM_USB_SERIAL_STATE_RI) != 0);
+    REQUIRE(strstr(mh.rs232_tx, "RING") != NULL);
+    REQUIRE(strstr(mh.usb_tx, "RING") != NULL);
+    close(caller_fd);
+
+    /* 14f. Forced port mode (AT$PORT=RS232) keeps locked_port pinned even after ATH0 */
+    modem_session_receive_port(&mh.sess, MODEM_PORT_RS232, (const uint8_t *)"AT$PORT=RS232H0\r", 16, now_us);
+    modem_session_step_ports(&mh.sess, now_us, true, true, true, true, true);
+    REQUIRE(mh.sess.at.locked_port == MODEM_PORT_RS232);
+    mux_clear_tx(&mh);
+    modem_session_receive_port(&mh.sess, MODEM_PORT_USB, (const uint8_t *)"AT\r", 3, now_us);
+    REQUIRE(mh.usb_tx_len == 0);
+
+    modem_session_shutdown(&mh.sess);
+}
+
+/* =========================================================================
+ * 15. 128x64 I2C OLED Framebuffer Pixel-to-ASCII OCR & Dashboard Verification (Issue #7)
+ * ========================================================================= */
+
+/*
+ * Ground-Truth Framebuffer OCR Helper:
+ * Reads a 6x8 character cell directly from the 1024-byte `modem_oled_fb_t` pixel matrix
+ * at (x, y) and matches the 5x7 column bitmaps against the 95 printable ASCII glyphs.
+ */
+static char oled_ocr_char_at(const modem_oled_fb_t *fb, int x, int y, uint8_t scale, bool invert)
+{
+    if (scale == 0) {
+        scale = 1;
+    }
+    uint8_t cols[5] = {0};
+    for (int col = 0; col < 5; col++) {
+        uint8_t bits = 0;
+        for (int row = 0; row < 7; row++) {
+            bool lit = modem_oled_get_pixel(fb, x + col * (int)scale, y + row * (int)scale);
+            if (invert) {
+                lit = !lit;
+            }
+            if (lit) {
+                bits |= (uint8_t)(1u << row);
+            }
+        }
+        cols[col] = bits;
+    }
+
+    for (int ch = 0x20; ch <= 0x7E; ch++) {
+        const uint8_t *g = modem_oled_glyph_5x7((char)ch);
+        if (memcmp(cols, g, 5) == 0) {
+            return (char)ch;
+        }
+    }
+    return '\0';
+}
+
+static void oled_ocr_line_at(const modem_oled_fb_t *fb,
+                             int x,
+                             int y,
+                             size_t max_chars,
+                             char *out_str)
+{
+    size_t i = 0;
+    for (; i < max_chars && (x + (int)(i * 6)) < MODEM_OLED_WIDTH; i++) {
+        char c = oled_ocr_char_at(fb, x + (int)(i * 6), y, 1, false);
+        out_str[i] = (c != '\0') ? c : '?';
+    }
+    out_str[i] = '\0';
+    while (i > 0 && out_str[i - 1] == ' ') {
+        out_str[--i] = '\0';
+    }
+}
+
+static void test_15_oled_128x64_framebuffer_ocr_and_i2c_packets(void)
+{
+    /* 15a. Null guards & out-of-bounds pixel clipping */
+    modem_oled_clear(NULL);
+    modem_oled_set_pixel(NULL, 0, 0, true);
+    REQUIRE(modem_oled_get_pixel(NULL, 0, 0) == false);
+    modem_oled_draw_hline(NULL, 0, 0, 10, true);
+    modem_oled_fill_rect(NULL, 0, 0, 10, 10, true);
+    modem_oled_draw_char(NULL, 0, 0, 'A', 1, false);
+    REQUIRE(modem_oled_draw_str(NULL, 0, 0, "A", 1, false) == 0);
+    modem_oled_draw_signal_bars(NULL, 0, 0, -50, true);
+    modem_oled_from_session(NULL, 0, NULL);
+    modem_oled_render_frame(NULL, NULL);
+
+    modem_oled_fb_t fb;
+    modem_oled_clear(&fb);
+    modem_oled_set_pixel(&fb, -1, 0, true);
+    modem_oled_set_pixel(&fb, 128, 0, true);
+    modem_oled_set_pixel(&fb, 0, -1, true);
+    modem_oled_set_pixel(&fb, 0, 64, true);
+    REQUIRE(modem_oled_get_pixel(&fb, -1, 0) == false);
+    REQUIRE(modem_oled_get_pixel(&fb, 128, 0) == false);
+    REQUIRE(modem_oled_get_pixel(&fb, 0, 64) == false);
+    modem_oled_draw_hline(&fb, 0, 0, 0, true);
+    modem_oled_fill_rect(&fb, 0, 0, 0, 5, true);
+    REQUIRE(modem_oled_draw_str(&fb, 0, 0, NULL, 0, false) == 0);
+
+    /* Non-printable char maps to '?' glyph */
+    REQUIRE(memcmp(modem_oled_glyph_5x7('\x01'), modem_oled_glyph_5x7('?'), 5) == 0);
+
+    /* 15b. Exhaustive 95-glyph (0x20..0x7E) pixel-accurate rendering & OCR round-trip */
+    for (int ch = 0x20; ch <= 0x7E; ch++) {
+        modem_oled_clear(&fb);
+        modem_oled_draw_char(&fb, 10, 16, (char)ch, 1, false);
+        REQUIRE(oled_ocr_char_at(&fb, 10, 16, 1, false) == (char)ch);
+
+        /* Also verify scale=2 and inverted rendering */
+        modem_oled_clear(&fb);
+        modem_oled_draw_char(&fb, 4, 8, (char)ch, 2, true);
+        REQUIRE(oled_ocr_char_at(&fb, 4, 8, 2, true) == (char)ch);
+    }
+    /* Verify scale=0 defaults to scale=1 */
+    modem_oled_clear(&fb);
+    modem_oled_draw_str(&fb, 0, 0, "OK", 0, false);
+    REQUIRE(oled_ocr_char_at(&fb, 0, 0, 1, false) == 'O');
+    REQUIRE(oled_ocr_char_at(&fb, 6, 0, 1, false) == 'K');
+
+    /* 15c. Verify Wi-Fi RSSI signal bars pixel geometry across all 5 tiers */
+    static const struct { bool conn; int8_t rssi; int expected_bars; } rssi_cases[] = {
+        { false, -50, 0 },
+        { true,  -85, 1 },
+        { true,  -72, 2 },
+        { true,  -60, 3 },
+        { true,  -50, 4 }
+    };
+    for (size_t i = 0; i < sizeof(rssi_cases) / sizeof(rssi_cases[0]); i++) {
+        modem_oled_clear(&fb);
+        modem_oled_draw_signal_bars(&fb, 0, 1, rssi_cases[i].rssi, rssi_cases[i].conn);
+        for (int b = 0; b < 4; b++) {
+            int bar_top_y = 1 + (8 - (b + 1) * 2);
+            bool top_lit = modem_oled_get_pixel(&fb, b * 2, bar_top_y);
+            REQUIRE(top_lit == (b < rssi_cases[i].expected_bars));
+            /* Bottom baseline pixel (y = 8) is always lit */
+            REQUIRE(modem_oled_get_pixel(&fb, b * 2, 8) == true);
+        }
+    }
+
+    /* 15d. Verify 3-Zone Dashboard Rendering across READY, OFF-HOOK, DIALING, RINGING, HANDSHAKING & ONLINE */
+    modem_session_t sess;
+    modem_session_init(&sess, NULL, NULL);
+    modem_oled_status_t st;
+    char line_top[32], line_banner[32], line_target[32], line_timer[32], line_cnt[32], line_prof[32];
+
+    /* State 1: Idle READY (no Wi-Fi, AUTO port, 115200 DTE, V.34 33600) */
+    modem_oled_from_session(&sess, 1000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 8, 1, 20, line_top);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    oled_ocr_line_at(&fb, 0, 25, 21, line_target);
+    oled_ocr_line_at(&fb, 0, 36, 21, line_timer);
+    oled_ocr_line_at(&fb, 0, 49, 21, line_cnt);
+    oled_ocr_line_at(&fb, 0, 57, 21, line_prof);
+
+    REQUIRE(strcmp(line_top, "NO WIFI AUTO 115200") == 0);
+    REQUIRE(strcmp(line_banner, "READY") == 0);
+    REQUIRE(strcmp(line_target, "LISTEN PORT :23") == 0);
+    REQUIRE(strcmp(line_timer, "TIME 00:00:00") == 0);
+    REQUIRE(strcmp(line_cnt, "TX:0 RX:0") == 0);
+    REQUIRE(strcmp(line_prof, "V.34 33.6k|E1V1&C1&D2") == 0);
+    /* Verify horizontal zone divider lines at y=11 and y=47 */
+    for (int x = 0; x < MODEM_OLED_WIDTH; x++) {
+        REQUIRE(modem_oled_get_pixel(&fb, x, 11) == true);
+        REQUIRE(modem_oled_get_pixel(&fb, x, 47) == true);
+    }
+
+    /* State 2: OFF-HOOK in COMMAND state with Wi-Fi connected (long IP -> 115k baud format) and SSID */
+    sess.wifi_connected = true;
+    strcpy(sess.wifi_ip_str, "192.168.100.42");
+    strcpy(sess.at.wifi_ssid, "RetroNet");
+    sess.at.locked_port = MODEM_PORT_USB;
+    sess.off_hook = true;
+    modem_oled_from_session(&sess, 2000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 8, 1, 20, line_top);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    oled_ocr_line_at(&fb, 0, 25, 21, line_target);
+    REQUIRE(strstr(line_top, "192.168.100.42 USB") != NULL);
+    REQUIRE(strcmp(line_banner, "OFF-HOOK") == 0);
+    REQUIRE(strcmp(line_target, "SSID:RetroNet :23") == 0);
+
+    /* Also test Wi-Fi connected with SSID fallback when IP is empty, and "WIFI OK" when both empty */
+    sess.wifi_ip_str[0] = '\0';
+    sess.at.active.dte_baud = 9600;
+    modem_oled_from_session(&sess, 2000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 8, 1, 20, line_top);
+    REQUIRE(strcmp(line_top, "RetroNet USB 9600") == 0);
+
+    sess.at.wifi_ssid[0] = '\0';
+    modem_oled_from_session(&sess, 2000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 8, 1, 20, line_top);
+    REQUIRE(strcmp(line_top, "WIFI OK USB 9600") == 0);
+
+    /* State 3: DIALING */
+    strcpy(sess.wifi_ip_str, "10.0.0.5");
+    sess.at.locked_port = MODEM_PORT_RS232;
+    sess.at.state = MODEM_STATE_DIALING;
+    strcpy(sess.dial_host, "bbs.fozztexx.com");
+    sess.dial_port = 23;
+    modem_oled_from_session(&sess, 3000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    oled_ocr_line_at(&fb, 0, 25, 21, line_target);
+    REQUIRE(strcmp(line_banner, "DIALING...") == 0);
+    REQUIRE(strcmp(line_target, "bbs.fozztexx.co:23") == 0);
+
+    /* State 4: RINGING */
+    sess.at.state = MODEM_STATE_RINGING;
+    modem_oled_from_session(&sess, 4000000ULL, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    REQUIRE(strcmp(line_banner, "RINGING") == 0);
+
+    /* State 5: HANDSHAKING across all modulation standards */
+    static const struct { uint8_t s37; const char *expected_banner; const char *expected_speed; } mod_cases[] = {
+        {  1, "TRAINING B103",  "300"   },
+        {  2, "TRAINING V.21",  "300"   },
+        {  3, "TRAINING B212",  "1.2k"  },
+        {  4, "TRAINING V.22",  "1.2k"  },
+        {  5, "TRAINING V.22B", "2.4k"  },
+        {  6, "TRAINING V.32",  "4.8k"  },
+        {  9, "TRAINING V.32",  "9.6k"  },
+        { 10, "TRAINING V.32B", "14.4k" },
+        { 12, "TRAINING V.34",  "28.8k" },
+        { 13, "TRAINING V.34",  "33.6k" },
+        { 14, "TRAINING V.90",  "56.0k" }
+    };
+    sess.at.state = MODEM_STATE_HANDSHAKING;
+    for (size_t i = 0; i < sizeof(mod_cases) / sizeof(mod_cases[0]); i++) {
+        sess.at.active.sregs[SREG_LINE_SPEED_CODE] = mod_cases[i].s37;
+        modem_oled_from_session(&sess, 5000000ULL, &st);
+        modem_oled_render_frame(&fb, &st);
+        oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+        oled_ocr_line_at(&fb, 0, 57, 21, line_prof);
+        REQUIRE(strcmp(line_banner, mod_cases[i].expected_banner) == 0);
+        REQUIRE(strstr(line_prof, mod_cases[i].expected_speed) != NULL);
+    }
+
+    /* State 6: ONLINE (standard & TLS) with live call duration timer (01:02:03 = 3723s) & TX/RX byte counters */
+    sess.at.active.sregs[SREG_LINE_SPEED_CODE] = 13;
+    sess.at.state = MODEM_STATE_ONLINE;
+    sess.call_connected_us = 1000000ULL;
+    sess.tx_bytes = 128;
+    sess.rx_bytes = 4096;
+    uint64_t online_now_us = sess.call_connected_us + (3723ULL * 1000000ULL);
+    modem_oled_from_session(&sess, online_now_us, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    oled_ocr_line_at(&fb, 0, 36, 21, line_timer);
+    oled_ocr_line_at(&fb, 0, 49, 21, line_cnt);
+    REQUIRE(strcmp(line_banner, "ONLINE 33600") == 0);
+    REQUIRE(strcmp(line_timer, "TIME 01:02:03") == 0);
+    REQUIRE(strcmp(line_cnt, "TX:128 RX:4096") == 0);
+
+    sess.dial_tls = true;
+    modem_oled_from_session(&sess, online_now_us, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    REQUIRE(strcmp(line_banner, "ONLINE 33600 TLS") == 0);
+
+    /* State 7: ONLINE_COMMAND (escaped via +++) */
+    sess.at.state = MODEM_STATE_ONLINE_COMMAND;
+    modem_oled_from_session(&sess, online_now_us, &st);
+    modem_oled_render_frame(&fb, &st);
+    oled_ocr_line_at(&fb, 0, 14, 21, line_banner);
+    REQUIRE(strcmp(line_banner, "ONLINE CMD 33600") == 0);
+
+    /* 15e. Verify SSD1306 vs SH1106 I2C init & page packet builders */
+    uint8_t init_pkt[32];
+    REQUIRE(modem_oled_build_init_packet(MODEM_OLED_CTRL_SSD1306, NULL, sizeof(init_pkt)) == 0);
+    REQUIRE(modem_oled_build_init_packet(MODEM_OLED_CTRL_SSD1306, init_pkt, 4) == 0);
+    size_t init_len = modem_oled_build_init_packet(MODEM_OLED_CTRL_SSD1306, init_pkt, sizeof(init_pkt));
+    REQUIRE(init_len > 20 && init_pkt[0] == 0x00 && init_pkt[1] == 0xAE && init_pkt[init_len - 1] == 0xAF);
+
+    uint8_t page_cmd[4];
+    REQUIRE(modem_oled_build_page_cmd(MODEM_OLED_CTRL_SSD1306, 0, NULL) == 0);
+    REQUIRE(modem_oled_build_page_cmd(MODEM_OLED_CTRL_SSD1306, 8, page_cmd) == 0);
+    /* SSD1306 page 3 -> 0xB3, column offset 0 -> lower 0x00, upper 0x10 */
+    REQUIRE(modem_oled_build_page_cmd(MODEM_OLED_CTRL_SSD1306, 3, page_cmd) == 4);
+    REQUIRE(page_cmd[0] == 0x00 && page_cmd[1] == 0xB3 && page_cmd[2] == 0x00 && page_cmd[3] == 0x10);
+    /* SH1106 page 3 -> 0xB3, column offset 2 -> lower 0x02, upper 0x10 */
+    REQUIRE(modem_oled_build_page_cmd(MODEM_OLED_CTRL_SH1106, 3, page_cmd) == 4);
+    REQUIRE(page_cmd[0] == 0x00 && page_cmd[1] == 0xB3 && page_cmd[2] == 0x02 && page_cmd[3] == 0x10);
+
+    uint8_t page_data[1 + MODEM_OLED_WIDTH];
+    REQUIRE(modem_oled_build_page_data(NULL, 0, page_data) == 0);
+    REQUIRE(modem_oled_build_page_data(&fb, 0, NULL) == 0);
+    REQUIRE(modem_oled_build_page_data(&fb, 8, page_data) == 0);
+    REQUIRE(modem_oled_build_page_data(&fb, 0, page_data) == 1 + MODEM_OLED_WIDTH);
+    REQUIRE(page_data[0] == 0x40);
+    REQUIRE(memcmp(&page_data[1], &fb.pixels[0], MODEM_OLED_WIDTH) == 0);
+}
+
+#if defined(HAVE_MBEDTLS)
+/* =========================================================================
+ * 16. Real Cryptographic Mbed TLS (ATDTS) End-to-End Session Verification (Issue #9)
+ * ========================================================================= */
+
+/* Self-signed ECDSA P-256 X.509v3 CA/Server Certificate for CN=127.0.0.1 (Valid 2020..2099) */
+static const char g_test_tls_cert_pem[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBfjCCASWgAwIBAgIUKBHTkROtqLBiKEkRr5RKXnAiDSswCgYIKoZIzj0EAwIw\n"
+    "FDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTkxMjMx\n"
+    "MjM1OTU5WjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIBBggqhkjO\n"
+    "PQMBBwNCAAQwUQwCEjl8rRCjFnVs/popbUdDjoXnsO8uEKdW6nqm2MVkkuRDnIhv\n"
+    "UcbmGrkd5jepSDqEdp8K+PBuB2Z3ENdFo1MwUTAdBgNVHQ4EFgQUcl+0HY1Kscb5\n"
+    "fhWxsKsk9tyMbqwwHwYDVR0jBBgwFoAUcl+0HY1Kscb5fhWxsKsk9tyMbqwwDwYD\n"
+    "VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiA+nt+pkFntPL3aiaricXRm\n"
+    "Tr0sg7MMXdB86/3hf1BmmwIgcYIWDHp23N9BBWoGcdosnpXZFB6yUomoxcLUZZhs\n"
+    "HZM=\n"
+    "-----END CERTIFICATE-----\n";
+
+static const char g_test_tls_key_pem[] =
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "MHcCAQEEIN+bTzKwlU4cmen+SShUy/+PcGpc/FQw4rlNZKv5ndSfoAoGCCqGSM49\n"
+    "AwEHoUQDQgAEMFEMAhI5fK0QoxZ1bP6aKW1HQ46F57DvLhCnVup6ptjFZJLkQ5yI\n"
+    "b1HG5hq5HeY3qUg6hHafCvjwbgdmdxDXRQ==\n"
+    "-----END EC PRIVATE KEY-----\n";
+
+typedef struct {
+    int                      listen_fd;
+    int                      client_fd;
+    bool                     hs_done;
+    char                     received_sni[96];
+    mbedtls_ssl_context      ssl;
+    mbedtls_ssl_config       conf;
+    mbedtls_entropy_context  entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+    mbedtls_x509_crt         srvcert;
+    mbedtls_pk_context       pkey;
+} local_tls_server_t;
+
+static int srv_bio_send(void *ctx, const unsigned char *buf, size_t len)
+{
+    int fd = *(const int *)ctx;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t w = send(fd, buf, len, flags);
+    if (w >= 0) return (int)w;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
+    return -1;
+}
+
+static int srv_bio_recv(void *ctx, unsigned char *buf, size_t len)
+{
+    int fd = *(const int *)ctx;
+    ssize_t r = recv(fd, buf, len, 0);
+    if (r > 0) return (int)r;
+    if (r == 0) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    }
+    return -1;
+}
+
+static int srv_sni_cb(void *p_info, mbedtls_ssl_context *ssl, const unsigned char *name, size_t name_len)
+{
+    local_tls_server_t *srv = (local_tls_server_t *)p_info;
+    size_t copy_len = (name_len < sizeof(srv->received_sni) - 1) ? name_len : (sizeof(srv->received_sni) - 1);
+    memcpy(srv->received_sni, name, copy_len);
+    srv->received_sni[copy_len] = '\0';
+    return mbedtls_ssl_set_hs_own_cert(ssl, &srv->srvcert, &srv->pkey);
+}
+
+static void local_tls_server_init(local_tls_server_t *srv, uint16_t *port_out)
+{
+    memset(srv, 0, sizeof(*srv));
+    srv->listen_fd = create_local_tcp_server(port_out);
+    int flags = fcntl(srv->listen_fd, F_GETFL, 0);
+    (void)fcntl(srv->listen_fd, F_SETFL, flags | O_NONBLOCK);
+    srv->client_fd = -1;
+
+#if MBEDTLS_VERSION_MAJOR >= 3
+    (void)psa_crypto_init();
+#endif
+    mbedtls_ssl_init(&srv->ssl);
+    mbedtls_ssl_config_init(&srv->conf);
+    mbedtls_entropy_init(&srv->entropy);
+    mbedtls_ctr_drbg_init(&srv->ctr_drbg);
+    mbedtls_x509_crt_init(&srv->srvcert);
+    mbedtls_pk_init(&srv->pkey);
+
+    static const unsigned char pers[] = "retromodem_tls_srv";
+    REQUIRE(mbedtls_ctr_drbg_seed(&srv->ctr_drbg, mbedtls_entropy_func, &srv->entropy,
+                                  pers, sizeof(pers) - 1) == 0);
+    REQUIRE(mbedtls_x509_crt_parse(&srv->srvcert,
+                                   (const unsigned char *)g_test_tls_cert_pem,
+                                   sizeof(g_test_tls_cert_pem)) == 0);
+#if MBEDTLS_VERSION_MAJOR >= 3
+    REQUIRE(mbedtls_pk_parse_key(&srv->pkey,
+                                 (const unsigned char *)g_test_tls_key_pem,
+                                 sizeof(g_test_tls_key_pem),
+                                 NULL, 0,
+                                 mbedtls_ctr_drbg_random, &srv->ctr_drbg) == 0);
+#else
+    REQUIRE(mbedtls_pk_parse_key(&srv->pkey,
+                                 (const unsigned char *)g_test_tls_key_pem,
+                                 sizeof(g_test_tls_key_pem),
+                                 NULL, 0) == 0);
+#endif
+    REQUIRE(mbedtls_ssl_config_defaults(&srv->conf,
+                                        MBEDTLS_SSL_IS_SERVER,
+                                        MBEDTLS_SSL_TRANSPORT_STREAM,
+                                        MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+    mbedtls_ssl_conf_rng(&srv->conf, mbedtls_ctr_drbg_random, &srv->ctr_drbg);
+    mbedtls_ssl_conf_sni(&srv->conf, srv_sni_cb, srv);
+    REQUIRE(mbedtls_ssl_conf_own_cert(&srv->conf, &srv->srvcert, &srv->pkey) == 0);
+    REQUIRE(mbedtls_ssl_setup(&srv->ssl, &srv->conf) == 0);
+}
+
+static void local_tls_server_step(local_tls_server_t *srv)
+{
+    if (srv->client_fd < 0) {
+        struct sockaddr_in cli_addr;
+        socklen_t cli_len = sizeof(cli_addr);
+        int fd = accept(srv->listen_fd, (struct sockaddr *)&cli_addr, &cli_len);
+        if (fd >= 0) {
+            int flags = fcntl(fd, F_GETFL, 0);
+            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            srv->client_fd = fd;
+            mbedtls_ssl_set_bio(&srv->ssl, &srv->client_fd, srv_bio_send, srv_bio_recv, NULL);
+        }
+    }
+    if (srv->client_fd >= 0 && !srv->hs_done) {
+        int rc = mbedtls_ssl_handshake(&srv->ssl);
+        if (rc == 0) {
+            srv->hs_done = true;
+        }
+    }
+}
+
+static void local_tls_server_free(local_tls_server_t *srv)
+{
+    if (srv->client_fd >= 0) {
+        close(srv->client_fd);
+        srv->client_fd = -1;
+    }
+    if (srv->listen_fd >= 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+    }
+    mbedtls_ssl_free(&srv->ssl);
+    mbedtls_ssl_config_free(&srv->conf);
+    mbedtls_pk_free(&srv->pkey);
+    mbedtls_x509_crt_free(&srv->srvcert);
+    mbedtls_ctr_drbg_free(&srv->ctr_drbg);
+    mbedtls_entropy_free(&srv->entropy);
+}
+
+static void e2e_advance_tls_until_audio_done(e2e_modem_t *m,
+                                             local_tls_server_t *srv,
+                                             uint64_t *now_us,
+                                             bool dtr,
+                                             bool rts)
+{
+    int16_t pcm[1200];
+    int guard = 0;
+    while (!modem_dsp_is_sequence_done(&m->dsp) && guard < 500) {
+        modem_dsp_render(&m->dsp, pcm, 1200);
+        *now_us += 50000ULL;
+        local_tls_server_step(srv);
+        if (m->sess.tls.active && !m->sess.tls.handshake_done) {
+            modem_session_step(&m->sess, *now_us, dtr, rts, false);
+            local_tls_server_step(srv);
+        }
+        guard++;
+    }
+    modem_session_step(&m->sess, *now_us, dtr, rts, modem_dsp_is_sequence_done(&m->dsp));
+}
+
+static void test_16_real_mbedtls_atdts_handshake_and_data_bridge(void)
+{
+    /* 16a. Direct modem_tls API null & boundary checks */
+    modem_tls_init(NULL);
+    modem_tls_t dummy_tls;
+    modem_tls_init(&dummy_tls);
+    REQUIRE(modem_tls_start(NULL, 0, "127.0.0.1", false, NULL) == -1);
+    REQUIRE(modem_tls_start(&dummy_tls, -1, "127.0.0.1", false, NULL) == -1);
+    REQUIRE(modem_tls_start(&dummy_tls, 0, "127.0.0.1", true, "INVALID_PEM") == -1);
+    REQUIRE(modem_tls_step_handshake(NULL) == -1);
+    REQUIRE(modem_tls_step_handshake(&dummy_tls) == -1);
+    uint8_t tmp_buf[8];
+    REQUIRE(modem_tls_read(NULL, tmp_buf, sizeof(tmp_buf)) == -2);
+    REQUIRE(modem_tls_read(&dummy_tls, tmp_buf, sizeof(tmp_buf)) == -2);
+    REQUIRE(modem_tls_write(NULL, tmp_buf, sizeof(tmp_buf)) == -1);
+    REQUIRE(modem_tls_write(&dummy_tls, tmp_buf, sizeof(tmp_buf)) == -1);
+    modem_tls_close(NULL);
+    modem_tls_close(&dummy_tls);
+
+    /* 16b. End-to-End ATDTS Call with Permissive Self-Signed Verification (AT$TLSVFY=0 default) */
+    uint16_t tls_port = 0;
+    local_tls_server_t srv;
+    local_tls_server_init(&srv, &tls_port);
+
+    e2e_modem_t m;
+    memset(&m, 0, sizeof(m));
+    modem_dsp_init(&m.dsp);
+    modem_session_hal_t hal = {
+        .serial_tx     = e2e_hal_serial_tx,
+        .audio_cmd     = e2e_hal_audio_cmd,
+        .fsk_push_byte = e2e_hal_fsk_push
+    };
+    modem_session_init(&m.sess, &hal, &m);
+
+    uint64_t now_us = 1000000ULL;
+    char dial_cmd[64];
+    snprintf(dial_cmd, sizeof(dial_cmd), "ATS37=5DTS 127.0.0.1:%u\r", (unsigned)tls_port);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_DIALING_DIGITS);
+    REQUIRE(m.sess.dial_tls == true);
+
+    /* Finish DTMF -> opens TCP socket and initiates non-blocking Mbed TLS client handshake */
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_RINGBACK_CONNECTING);
+    REQUIRE(m.sess.tls.active == true);
+
+    /* Finish Ringback + Mbed TLS handshake -> transitions to V.22bis HANDSHAKING */
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(srv.hs_done == true);
+    REQUIRE(m.sess.tls.handshake_done == true);
+    REQUIRE(strcmp(srv.received_sni, "127.0.0.1") == 0);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_HANDSHAKING);
+
+    /* Finish V.22bis Handshake -> ONLINE with CONNECT 2400 */
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+    REQUIRE(strstr(m.serial_tx_buf, "CONNECT 2400") != NULL);
+
+    /* Verify zero-length write returns 0 */
+    REQUIRE(modem_tls_write(&m.sess.tls, (const uint8_t *)"", 0) == 0);
+
+    /* Exchange encrypted Telnet IAC + ZMODEM 0xFF-escaped data over the live TLS stream */
+    e2e_clear_serial(&m);
+    const uint8_t srv_to_client[] = {
+        TELNET_IAC, TELNET_DO, TELOPT_TTYPE,
+        'T', 'L', 'S', 0xFF, 0xFF, '!'
+    };
+    REQUIRE(mbedtls_ssl_write(&srv.ssl, srv_to_client, sizeof(srv_to_client)) == (int)sizeof(srv_to_client));
+
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.serial_tx_len == 5);
+    REQUIRE(memcmp(m.serial_tx_buf, "TLS\xFF!", 5) == 0);
+    REQUIRE(m.sess.rx_bytes == 5);
+
+    /* Verify server receives encrypted Telnet IAC WILL TTYPE response */
+    uint8_t srv_rx[32];
+    int s_got = mbedtls_ssl_read(&srv.ssl, srv_rx, sizeof(srv_rx));
+    REQUIRE(s_got == 3);
+    REQUIRE(srv_rx[0] == TELNET_IAC && srv_rx[1] == TELNET_WILL && srv_rx[2] == TELOPT_TTYPE);
+
+    /* Send DTE data containing 0xFF -> encrypted and doubled to server */
+    const uint8_t dte_payload[] = { 'S', 0xFF, 'K' };
+    modem_session_receive_serial(&m.sess, dte_payload, sizeof(dte_payload), now_us);
+    REQUIRE(m.sess.tx_bytes == 3);
+    s_got = mbedtls_ssl_read(&srv.ssl, srv_rx, sizeof(srv_rx));
+    REQUIRE(s_got == 4);
+    REQUIRE(srv_rx[0] == 'S' && srv_rx[1] == 0xFF && srv_rx[2] == 0xFF && srv_rx[3] == 'K');
+
+    /* Hang up via DTR drop */
+    modem_session_step(&m.sess, now_us, false, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(m.sess.tls.active == false);
+    local_tls_server_free(&srv);
+
+    /* 16c. Strict Certificate Verification (AT$TLSVFY=1) WITH Trusted CA Certificate -> Succeeds */
+    local_tls_server_init(&srv, &tls_port);
+    m.sess.tls_ca_pem = g_test_tls_cert_pem;
+    e2e_clear_serial(&m);
+    snprintf(dial_cmd, sizeof(dial_cmd), "AT$TLSVFY=1DTS 127.0.0.1:%u\r", (unsigned)tls_port);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_ONLINE);
+    REQUIRE(strstr(m.serial_tx_buf, "CONNECT 2400") != NULL);
+
+    /* Remote TLS server sends clean close_notify -> client detects EOF and emits NO CARRIER */
+    e2e_clear_serial(&m);
+    (void)mbedtls_ssl_close_notify(&srv.ssl);
+    now_us += 100000ULL;
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(strstr(m.serial_tx_buf, "NO CARRIER") != NULL);
+    local_tls_server_free(&srv);
+
+    /* 16d. Strict Certificate Verification (AT$TLSVFY=1) WITHOUT Trusted CA -> Rejects Untrusted Cert */
+    local_tls_server_init(&srv, &tls_port);
+    m.sess.tls_ca_pem = NULL;
+    e2e_clear_serial(&m);
+    snprintf(dial_cmd, sizeof(dial_cmd), "AT$TLSVFY=1DTS 127.0.0.1:%u\r", (unsigned)tls_port);
+    modem_session_receive_serial(&m.sess, (const uint8_t *)dial_cmd, strlen(dial_cmd), now_us);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(m.sess.call_stage == CALL_STAGE_FAIL_TONE);
+    e2e_advance_tls_until_audio_done(&m, &srv, &now_us, true, true);
+    REQUIRE(m.sess.at.state == MODEM_STATE_COMMAND);
+    REQUIRE(strstr(m.serial_tx_buf, "NO CARRIER") != NULL);
+    local_tls_server_free(&srv);
+
+    modem_session_shutdown(&m.sess);
+}
+#endif /* HAVE_MBEDTLS */
+
 int main(void)
 {
     printf("=== RetroModem-ESP Engineering & DSP Verification Suite ===\n");
 
-    printf(" [01/12] 32-bit DDS oscillator spectral purity (SFDR > 45 dB) & phase continuity...\n");
+    printf(" [01/16] 32-bit DDS oscillator spectral purity (SFDR > 45 dB) & phase continuity...\n");
     test_01_dds_spectral_purity_and_phase_continuity();
 
-    printf(" [02/12] PSTN 300-3400 Hz Butterworth filter (-3.01 dB @ 300/3400 Hz) & stopband...\n");
+    printf(" [02/16] PSTN 300-3400 Hz Butterworth filter (-3.01 dB @ 300/3400 Hz) & stopband...\n");
     test_02_pstn_bandpass_filter_response();
 
-    printf(" [03/12] Call progress tones & exhaustive 16-key ITU-T Q.23 DTMF matrix...\n");
+    printf(" [03/16] Call progress tones & exhaustive 16-key ITU-T Q.23 DTMF matrix...\n");
     test_03_call_progress_and_dtmf_matrix();
 
-    printf(" [04/12] ITU-T V.22bis/V.32/V.34 LFSR scramblers & self-sync descrambler loopback...\n");
+    printf(" [04/16] ITU-T V.22bis/V.32/V.34 LFSR scramblers & self-sync descrambler loopback...\n");
     test_04_itut_scramblers_and_descrambler_loopback();
 
-    printf(" [05/12] All 6 ITU-T/Bell handshake state machines & V.34 21-tone probing comb...\n");
+    printf(" [05/16] All 6 ITU-T/Bell handshake state machines & V.34 21-tone probing comb...\n");
     test_05_handshake_state_machines_spectral_verification();
 
-    printf(" [06/12] Live 300-baud FSK modulator -> Goertzel FSK demodulator loopback...\n");
+    printf(" [06/16] Live 300-baud FSK modulator -> Goertzel FSK demodulator loopback...\n");
     test_06_live_300baud_fsk_mod_demod_loopback();
 
-    printf(" [07/12] Speaker policy (ATM0..3) & volume attenuation (ATL0..3) matrix...\n");
+    printf(" [07/16] Speaker policy (ATM0..3) & volume attenuation (ATL0..3) matrix...\n");
     test_07_speaker_policy_and_volume_matrix();
 
-    printf(" [08/12] Hayes TIES (+++) guard-time escape microsecond boundary torture...\n");
+    printf(" [08/16] Hayes TIES (+++) guard-time escape microsecond boundary torture...\n");
     test_08_ties_escape_microsecond_boundaries();
 
-    printf(" [09/12] RFC 854 Telnet byte-by-byte split packets & ZMODEM 0xFF boundaries...\n");
+    printf(" [09/16] RFC 854 Telnet byte-by-byte split packets & ZMODEM 0xFF boundaries...\n");
     test_09_telnet_split_packets_and_buffer_boundaries();
 
-    printf(" [10/12] Token-bucket DCE baud rate pacer 10s drift & burst window bounds...\n");
+    printf(" [10/16] Token-bucket DCE baud rate pacer 10s drift & burst window bounds...\n");
     test_10_pacer_long_duration_rate_accuracy();
 
-    printf(" [11/12] Hayes AT command parser, line editor bounds & result code matrix...\n");
+    printf(" [11/16] Hayes AT command parser, line editor bounds & result code matrix...\n");
     test_11_hayes_at_engine_and_boundary_conditions();
 
 #if defined(HAVE_SPANDSP)
-    printf(" [12/13] External SpanDSP (libspandsp) ground-truth demodulation (DTMF, ANSam, V.8, V.22bis 16-QAM, V.21/Bell103)...\n");
+    printf(" [12/16] External SpanDSP (libspandsp) ground-truth demodulation (DTMF, ANSam, V.8, V.22bis 16-QAM, V.21/Bell103)...\n");
     test_12_spandsp_external_reference_verification();
 #else
-    printf(" [12/13] External SpanDSP (libspandsp) ground-truth suite skipped (compile with -DHAVE_SPANDSP=1 -lspandsp)\n");
+    printf(" [12/16] External SpanDSP (libspandsp) ground-truth suite skipped (compile with -DHAVE_SPANDSP=1 -lspandsp)\n");
 #endif
 
-    printf(" [13/13] Real kernel TCP socket & end-to-end modem session lifecycle integration...\n");
+    printf(" [13/16] Real kernel TCP socket & end-to-end modem session lifecycle integration...\n");
     test_13_real_tcp_socket_end_to_end_session();
+
+    printf(" [14/16] Dual-host multiplexer (USB-C CDC-ACM + DB9 RS-232) & virtual DCE line states...\n");
+    test_14_dual_host_usb_rs232_mux_and_virtual_line_states();
+
+    printf(" [15/16] 128x64 I2C OLED (SSD1306/SH1106) framebuffer OCR & 3-zone dashboard verification...\n");
+    test_15_oled_128x64_framebuffer_ocr_and_i2c_packets();
+
+#if defined(HAVE_MBEDTLS)
+    printf(" [16/16] Real Mbed TLS (ATDTS) cryptographic handshake, SNI, X.509 verify & Telnet/ZMODEM bridge...\n");
+    test_16_real_mbedtls_atdts_handshake_and_data_bridge();
+#else
+    printf(" [16/16] Real Mbed TLS (ATDTS) suite skipped (compile with -DHAVE_MBEDTLS=1 -lmbedtls)\n");
+#endif
 
     printf("=== PASSED: All test suites (%u assertions verified) ===\n", g_assertions_passed);
     return 0;

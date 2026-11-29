@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <sys/time.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 
 static void set_nonblocking(int fd)
@@ -21,6 +23,35 @@ static void set_nonblocking(int fd)
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+    int nodelay = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+}
+
+size_t modem_format_usb_cdc_serial_state_notif(uint16_t serial_state_bitmap, uint8_t out_notif[10])
+{
+    if (!out_notif) {
+        return 0;
+    }
+    /*
+     * USB PSTN Subclass 6.3.5 SerialState Notification (10 bytes):
+     *   bmRequestType = 0xA1 (Device-to-Host | Class | Interface)
+     *   bNotification = 0x20 (CDC_NOTIF_SERIAL_STATE)
+     *   wValue        = 0x0000
+     *   wIndex        = 0x0000 (Interface 0)
+     *   wLength       = 0x0002 (2-byte UART state bitmap)
+     *   data          = serial_state_bitmap (little-endian)
+     */
+    out_notif[0] = 0xA1;
+    out_notif[1] = (uint8_t)MODEM_USB_NOTIF_SERIAL_STATE;
+    out_notif[2] = 0x00;
+    out_notif[3] = 0x00;
+    out_notif[4] = 0x00;
+    out_notif[5] = 0x00;
+    out_notif[6] = 0x02;
+    out_notif[7] = 0x00;
+    out_notif[8] = (uint8_t)(serial_state_bitmap & 0xFFu);
+    out_notif[9] = (uint8_t)((serial_state_bitmap >> 8) & 0xFFu);
+    return 10;
 }
 
 static void emit_audio_cmd(modem_session_t *sess,
@@ -47,6 +78,25 @@ static void emit_audio_cmd(modem_session_t *sess,
     sess->hal.audio_cmd(sess->hal_ctx, &cmd);
 }
 
+static modem_port_t active_tx_port(const modem_session_t *sess)
+{
+    if (sess->at.locked_port != MODEM_PORT_AUTO) {
+        return sess->at.locked_port;
+    }
+    return sess->at.active.port_mode;
+}
+
+static void hal_emit_serial_tx(modem_session_t *sess, const uint8_t *data, size_t len)
+{
+    modem_port_t port = active_tx_port(sess);
+    if (sess->hal.serial_tx_port) {
+        sess->hal.serial_tx_port(sess->hal_ctx, port, data, len);
+    }
+    if (sess->hal.serial_tx) {
+        sess->hal.serial_tx(sess->hal_ctx, data, len);
+    }
+}
+
 static void serial_tx_bytes(modem_session_t *sess,
                             const uint8_t *data,
                             size_t len,
@@ -55,14 +105,41 @@ static void serial_tx_bytes(modem_session_t *sess,
     if (!sess || !data || len == 0) {
         return;
     }
-    if (sess->hal.serial_tx) {
-        sess->hal.serial_tx(sess->hal_ctx, data, len);
-    }
+    hal_emit_serial_tx(sess, data, len);
     sess->rd_led_off_us = now_us + ((uint64_t)MODEM_LED_PULSE_MS * 1000ULL);
+}
+
+static ssize_t session_net_send(modem_session_t *sess, const uint8_t *data, size_t len)
+{
+    if (!sess || sess->tcp_sock < 0 || !data || len == 0) {
+        return -1;
+    }
+    if (sess->tls.active) {
+        return modem_tls_write(&sess->tls, data, len);
+    }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    return send(sess->tcp_sock, data, len, flags);
+}
+
+static ssize_t session_net_recv(modem_session_t *sess, uint8_t *buf, size_t max_len)
+{
+    if (!sess || sess->tcp_sock < 0 || !buf || max_len == 0) {
+        return -1;
+    }
+    if (sess->tls.active) {
+        return modem_tls_read(&sess->tls, buf, max_len);
+    }
+    return recv(sess->tcp_sock, buf, max_len, 0);
 }
 
 static void close_active_call(modem_session_t *sess)
 {
+    if (sess->tls.active) {
+        modem_tls_close(&sess->tls);
+    }
     if (sess->tcp_sock >= 0) {
         close(sess->tcp_sock);
         sess->tcp_sock = -1;
@@ -74,9 +151,14 @@ static void close_active_call(modem_session_t *sess)
     sess->carrier_detect = false;
     sess->off_hook = false;
     sess->ring_indicator = false;
+    sess->dial_tls = false;
+    sess->call_connected_us = 0;
     sess->call_stage = CALL_STAGE_IDLE;
     sess->at.state = MODEM_STATE_COMMAND;
     sess->at.active.sregs[SREG_RING_COUNTER] = 0;
+    if (sess->at.active.port_mode == MODEM_PORT_AUTO) {
+        sess->at.locked_port = MODEM_PORT_AUTO;
+    }
     emit_audio_cmd(sess, AUDIO_CMD_STOP, false, NULL);
 }
 
@@ -123,8 +205,8 @@ static int open_tcp_connection(const char *host, uint16_t port, modem_result_t *
 static void sess_cb_emit_tx(void *ctx, const char *data, size_t len)
 {
     modem_session_t *sess = (modem_session_t *)ctx;
-    if (sess->hal.serial_tx && data && len > 0) {
-        sess->hal.serial_tx(sess->hal_ctx, (const uint8_t *)data, len);
+    if (data && len > 0) {
+        hal_emit_serial_tx(sess, (const uint8_t *)data, len);
     }
 }
 
@@ -132,16 +214,20 @@ static bool sess_cb_on_dial(void *ctx,
                             const char *host,
                             uint16_t port,
                             bool pulse_dial,
-                            bool raw_override)
+                            bool raw_override,
+                            bool tls_override)
 {
     modem_session_t *sess = (modem_session_t *)ctx;
+    modem_port_t saved_lock = sess->at.locked_port;
     close_active_call(sess);
+    sess->at.locked_port = saved_lock;
 
     strncpy(sess->dial_host, host, sizeof(sess->dial_host) - 1);
     sess->dial_host[sizeof(sess->dial_host) - 1] = '\0';
     sess->dial_port = port;
     sess->dial_pulse = pulse_dial;
     sess->dial_raw_override = raw_override;
+    sess->dial_tls = tls_override;
     sess->answer_handshake = false;
 
     sess->off_hook = true;
@@ -171,6 +257,7 @@ static bool sess_cb_on_answer(void *ctx)
     sess->off_hook = true;
     sess->answer_handshake = true;
     sess->dial_raw_override = false;
+    sess->dial_tls = false;
     sess->at.state = MODEM_STATE_HANDSHAKING;
     sess->call_stage = CALL_STAGE_HANDSHAKING;
     emit_audio_cmd(sess, AUDIO_CMD_HANDSHAKE, true, NULL);
@@ -180,9 +267,11 @@ static bool sess_cb_on_answer(void *ctx)
 static void sess_cb_on_hangup(void *ctx, bool off_hook)
 {
     modem_session_t *sess = (modem_session_t *)ctx;
+    modem_port_t saved_lock = sess->at.locked_port;
     close_active_call(sess);
     sess->off_hook = off_hook;
     if (off_hook) {
+        sess->at.locked_port = saved_lock;
         emit_audio_cmd(sess, AUDIO_CMD_DIAL_TONE, false, NULL);
     }
 }
@@ -272,6 +361,8 @@ void modem_session_init(modem_session_t *sess, const modem_session_hal_t *hal, v
     sess->listen_sock = -1;
     sess->pending_accept_sock = -1;
     sess->ring_cadence_us = 3000000ULL; /* 3.0s default ring cadence */
+    sess->wifi_rssi_dbm = -58;
+    modem_tls_init(&sess->tls);
     if (hal) {
         sess->hal = *hal;
     }
@@ -390,13 +481,33 @@ static void refresh_hw_lines(modem_session_t *sess,
         leds |= MODEM_LED_BIT_CD;
     }
 
-    sess->hw_lines.dtr_in   = dtr_active;
-    sess->hw_lines.rts_in   = rts_active;
-    sess->hw_lines.cts_out  = cts;
-    sess->hw_lines.dcd_out  = dcd;
-    sess->hw_lines.dsr_out  = dsr;
-    sess->hw_lines.ri_out   = ri;
-    sess->hw_lines.led_mask = leds;
+    uint16_t usb_state = 0;
+    if (dcd) {
+        usb_state |= MODEM_USB_SERIAL_STATE_DCD;
+    }
+    if (dsr) {
+        usb_state |= MODEM_USB_SERIAL_STATE_DSR;
+    }
+    if (ri) {
+        usb_state |= MODEM_USB_SERIAL_STATE_RI;
+    }
+
+    sess->hw_lines.dtr_in           = dtr_active;
+    sess->hw_lines.rts_in           = rts_active;
+    sess->hw_lines.cts_out          = cts;
+    sess->hw_lines.dcd_out          = dcd;
+    sess->hw_lines.dsr_out          = dsr;
+    sess->hw_lines.ri_out           = ri;
+    sess->hw_lines.led_mask         = leds;
+    sess->hw_lines.usb_serial_state = usb_state;
+
+    if (!sess->usb_serial_state_init || usb_state != sess->prev_usb_serial_state) {
+        sess->usb_serial_state_init = true;
+        sess->prev_usb_serial_state = usb_state;
+        if (sess->hal.usb_serial_state) {
+            sess->hal.usb_serial_state(sess->hal_ctx, usb_state);
+        }
+    }
 }
 
 bool modem_session_apply_autobaud_pulse(modem_session_t *sess, uint32_t low_pulse_us)
@@ -418,13 +529,46 @@ bool modem_session_apply_autobaud_pulse(modem_session_t *sess, uint32_t low_puls
     return true;
 }
 
-void modem_session_receive_serial(modem_session_t *sess,
-                                  const uint8_t *data,
-                                  size_t len,
-                                  uint64_t now_us)
+static bool buffer_starts_at_command(const modem_at_t *at, const uint8_t *data, size_t len)
+{
+    if (at->cmd_len > 0) {
+        return (toupper((unsigned char)at->cmd_buf[0]) == 'A');
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t ch = data[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        return (toupper((unsigned char)ch) == 'A');
+    }
+    return false;
+}
+
+void modem_session_receive_port(modem_session_t *sess,
+                                modem_port_t port,
+                                const uint8_t *data,
+                                size_t len,
+                                uint64_t now_us)
 {
     if (!sess || !data || len == 0) {
         return;
+    }
+
+    /* Enforce forced port selection (AT$PORT=RS232 or AT$PORT=USB) */
+    if (sess->at.active.port_mode != MODEM_PORT_AUTO) {
+        sess->at.locked_port = sess->at.active.port_mode;
+    }
+
+    if (port != MODEM_PORT_AUTO) {
+        if (sess->at.locked_port != MODEM_PORT_AUTO && sess->at.locked_port != port) {
+            /* Reject input from non-locked port to prevent dual-host cross-talk */
+            return;
+        }
+        if (sess->at.locked_port == MODEM_PORT_AUTO &&
+            (sess->at.state == MODEM_STATE_COMMAND || sess->at.state == MODEM_STATE_RINGING) &&
+            buffer_starts_at_command(&sess->at, data, len)) {
+            sess->at.locked_port = port;
+        }
     }
 
     sess->sd_led_off_us = now_us + ((uint64_t)MODEM_LED_PULSE_MS * 1000ULL);
@@ -451,10 +595,14 @@ void modem_session_receive_serial(modem_session_t *sess,
         bool fsk_live = (sess->at.active.speaker_mode == 2 &&
                          modem_at_get_target_bps(&sess->at) == 300);
 
+        uint8_t tx_batch[256];
+        size_t tx_batch_len = 0;
+
         for (size_t i = 0; i < len; i++) {
             uint8_t fwd[4];
             size_t fwd_len = modem_escape_feed_byte(&sess->escape, data[i], now_us, s2, s12, fwd);
             if (fwd_len > 0) {
+                sess->tx_bytes += fwd_len;
                 if (fsk_live && sess->hal.fsk_push_byte) {
                     for (size_t k = 0; k < fwd_len; k++) {
                         sess->hal.fsk_push_byte(sess->hal_ctx, false, fwd[k]);
@@ -465,21 +613,56 @@ void modem_session_receive_serial(modem_session_t *sess,
                                                                fwd, fwd_len,
                                                                formatted, sizeof(formatted));
                 if (net_len > 0) {
-                    (void)send(sess->tcp_sock, formatted, net_len, 0);
+                    if (tx_batch_len + net_len > sizeof(tx_batch)) {
+                        (void)session_net_send(sess, tx_batch, tx_batch_len);
+                        tx_batch_len = 0;
+                    }
+                    memcpy(&tx_batch[tx_batch_len], formatted, net_len);
+                    tx_batch_len += net_len;
                 }
             }
+        }
+        if (tx_batch_len > 0) {
+            (void)session_net_send(sess, tx_batch, tx_batch_len);
         }
     }
 }
 
-void modem_session_step(modem_session_t *sess,
-                        uint64_t now_us,
-                        bool dtr_active,
-                        bool rts_active,
-                        bool audio_seq_done)
+void modem_session_receive_serial(modem_session_t *sess,
+                                  const uint8_t *data,
+                                  size_t len,
+                                  uint64_t now_us)
+{
+    modem_session_receive_port(sess, MODEM_PORT_AUTO, data, len, now_us);
+}
+
+void modem_session_step_ports(modem_session_t *sess,
+                              uint64_t now_us,
+                              bool rs232_dtr,
+                              bool rs232_rts,
+                              bool usb_dtr,
+                              bool usb_rts,
+                              bool audio_seq_done)
 {
     if (!sess) {
         return;
+    }
+
+    if (sess->at.active.port_mode != MODEM_PORT_AUTO) {
+        sess->at.locked_port = sess->at.active.port_mode;
+    }
+
+    bool dtr_active;
+    bool rts_active;
+    if (sess->at.locked_port == MODEM_PORT_USB) {
+        dtr_active = usb_dtr;
+        rts_active = usb_rts;
+    } else if (sess->at.locked_port == MODEM_PORT_RS232) {
+        dtr_active = rs232_dtr;
+        rts_active = rs232_rts;
+    } else {
+        dtr_active = rs232_dtr || usb_dtr;
+        rts_active = rs232_rts || usb_rts;
     }
 
     /* 1. Monitor DTR drop transitions (AT&D1 / AT&D2 / AT&D3) */
@@ -489,8 +672,13 @@ void modem_session_step(modem_session_t *sess,
                 sess->at.state = MODEM_STATE_ONLINE_COMMAND;
                 modem_at_emit_result(&sess->at, MODEM_RES_OK, 0);
             } else if (sess->at.active.dtr_mode == 2) {
+                modem_port_t notify_port = sess->at.locked_port;
                 close_active_call(sess);
+                sess->at.locked_port = notify_port;
                 modem_at_emit_result(&sess->at, MODEM_RES_NO_CARRIER, 0);
+                if (sess->at.active.port_mode == MODEM_PORT_AUTO) {
+                    sess->at.locked_port = MODEM_PORT_AUTO;
+                }
             } else if (sess->at.active.dtr_mode == 3) {
                 close_active_call(sess);
                 (void)modem_at_execute_line(&sess->at, "ATZ0");
@@ -558,11 +746,31 @@ void modem_session_step(modem_session_t *sess,
             sess->tcp_sock = open_tcp_connection(sess->dial_host,
                                                  sess->dial_port,
                                                  &sess->pending_fail_result);
+            if (sess->tcp_sock >= 0 && sess->dial_tls) {
+                if (modem_tls_start(&sess->tls,
+                                    sess->tcp_sock,
+                                    sess->dial_host,
+                                    sess->at.active.tls_verify,
+                                    sess->tls_ca_pem) < 0) {
+                    close(sess->tcp_sock);
+                    sess->tcp_sock = -1;
+                    sess->pending_fail_result = MODEM_RES_NO_CARRIER;
+                }
+            }
         }
         break;
 
     case CALL_STAGE_RINGBACK_CONNECTING:
-        if (audio_seq_done) {
+        if (sess->tcp_sock >= 0 && sess->tls.active && !sess->tls.handshake_done) {
+            int hs = modem_tls_step_handshake(&sess->tls);
+            if (hs < 0) {
+                modem_tls_close(&sess->tls);
+                close(sess->tcp_sock);
+                sess->tcp_sock = -1;
+                sess->pending_fail_result = MODEM_RES_NO_CARRIER;
+            }
+        }
+        if (audio_seq_done && (!sess->tls.active || sess->tls.handshake_done || sess->tcp_sock < 0)) {
             if (sess->tcp_sock >= 0) {
                 sess->call_stage = CALL_STAGE_HANDSHAKING;
                 sess->at.state = MODEM_STATE_HANDSHAKING;
@@ -587,6 +795,9 @@ void modem_session_step(modem_session_t *sess,
             modem_escape_init(&sess->escape, now_us);
 
             sess->carrier_detect = true;
+            sess->call_connected_us = now_us;
+            sess->tx_bytes = 0;
+            sess->rx_bytes = 0;
             sess->call_stage = CALL_STAGE_ONLINE;
             sess->at.state = MODEM_STATE_ONLINE;
 
@@ -602,8 +813,13 @@ void modem_session_step(modem_session_t *sess,
     case CALL_STAGE_FAIL_TONE:
         if (audio_seq_done) {
             modem_result_t r = sess->pending_fail_result;
+            modem_port_t notify_port = sess->at.locked_port;
             close_active_call(sess);
+            sess->at.locked_port = notify_port;
             modem_at_emit_result(&sess->at, r, 0);
+            if (sess->at.active.port_mode == MODEM_PORT_AUTO) {
+                sess->at.locked_port = MODEM_PORT_AUTO;
+            }
         }
         break;
 
@@ -622,11 +838,12 @@ void modem_session_step(modem_session_t *sess,
             sess->at.state = MODEM_STATE_ONLINE_COMMAND;
             modem_at_emit_result(&sess->at, MODEM_RES_OK, 0);
         } else if (flush_len > 0) {
+            sess->tx_bytes += flush_len;
             uint8_t formatted[6];
             size_t net_len = modem_telnet_format_serial_tx(&sess->telnet,
                                                            flush_buf, flush_len,
                                                            formatted, sizeof(formatted));
-            (void)send(sess->tcp_sock, formatted, net_len, 0);
+            (void)session_net_send(sess, formatted, net_len);
         }
 
         /* Respect hardware RTS flow control (when AT&K3 is active, stall RX if host deasserted RTS) */
@@ -641,7 +858,7 @@ void modem_session_step(modem_session_t *sess,
                 quota = sizeof(net_buf);
             }
             if (quota > 0) {
-                ssize_t r = recv(sess->tcp_sock, net_buf, quota, 0);
+                ssize_t r = session_net_recv(sess, net_buf, quota);
                 if (r > 0) {
                     modem_pacer_consume_bytes(&sess->pacer, (size_t)r);
                     size_t s_len = 0, rep_len = 0;
@@ -650,9 +867,10 @@ void modem_session_step(modem_session_t *sess,
                                                 serial_out, sizeof(serial_out), &s_len,
                                                 net_reply, sizeof(net_reply), &rep_len);
                     if (rep_len > 0) {
-                        (void)send(sess->tcp_sock, net_reply, rep_len, 0);
+                        (void)session_net_send(sess, net_reply, rep_len);
                     }
                     if (s_len > 0) {
+                        sess->rx_bytes += s_len;
                         if (sess->at.active.speaker_mode == 2 &&
                             modem_at_get_target_bps(&sess->at) == 300 &&
                             sess->hal.fsk_push_byte) {
@@ -663,13 +881,33 @@ void modem_session_step(modem_session_t *sess,
                         serial_tx_bytes(sess, serial_out, s_len, now_us);
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                    modem_port_t notify_port = sess->at.locked_port;
                     close_active_call(sess);
+                    sess->at.locked_port = notify_port;
                     modem_at_emit_result(&sess->at, MODEM_RES_NO_CARRIER, 0);
+                    if (sess->at.active.port_mode == MODEM_PORT_AUTO) {
+                        sess->at.locked_port = MODEM_PORT_AUTO;
+                    }
                 }
             }
         }
     }
 
-    /* 5. Update DCE RS-232 output pin states and front-panel LED bitmask */
+    /* 5. Update DCE RS-232 output pin states, virtual USB CDC lines, and front-panel LED bitmask */
     refresh_hw_lines(sess, now_us, dtr_active, rts_active);
+}
+
+void modem_session_step(modem_session_t *sess,
+                        uint64_t now_us,
+                        bool dtr_active,
+                        bool rts_active,
+                        bool audio_seq_done)
+{
+    modem_session_step_ports(sess,
+                             now_us,
+                             dtr_active,
+                             rts_active,
+                             dtr_active,
+                             rts_active,
+                             audio_seq_done);
 }

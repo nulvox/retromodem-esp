@@ -27,19 +27,7 @@ trap 'rm -rf "${COV_DIR}"' EXIT
 
 cd "${COV_DIR}"
 
-# 1. Compile ONLY core firmware modules with --coverage (test files are NOT instrumented)
-CORE_OBJS=()
-CORE_GCNOS=()
-for src in "${PROJECT_ROOT}"/components/modem_core/src/*.c; do
-    base="$(basename "${src}" .c)"
-    "${CC_BIN}" -std=c11 -Wall -Wextra -Werror -O0 --coverage \
-        -I"${PROJECT_ROOT}/components/modem_core/include" \
-        -c "${src}" -o "${base}.o"
-    CORE_OBJS+=("${base}.o")
-    CORE_GCNOS+=("${base}.gcno")
-done
-
-# 2. Auto-detect SpanDSP so external ground-truth tests run during coverage too
+# 1. Auto-detect SpanDSP and Mbed TLS so external ground-truth tests run during coverage too
 SPANDSP_CFLAGS=()
 SPANDSP_LIBS=()
 if pkg-config --exists spandsp 2>/dev/null; then
@@ -61,14 +49,47 @@ elif command -v nix >/dev/null 2>&1; then
     fi
 fi
 
+MBEDTLS_CFLAGS=()
+MBEDTLS_LIBS=()
+if pkg-config --exists mbedtls 2>/dev/null; then
+    MBEDTLS_CFLAGS+=(-DHAVE_MBEDTLS=1)
+    # shellcheck disable=SC2206
+    MBEDTLS_CFLAGS+=($(pkg-config --cflags mbedtls))
+    # shellcheck disable=SC2206
+    MBEDTLS_LIBS+=($(pkg-config --libs mbedtls mbedx509 mbedcrypto))
+elif [[ -f /usr/include/mbedtls/ssl.h ]]; then
+    MBEDTLS_CFLAGS+=(-DHAVE_MBEDTLS=1)
+    MBEDTLS_LIBS+=(-lmbedtls -lmbedx509 -lmbedcrypto)
+elif command -v nix >/dev/null 2>&1; then
+    MDEV="$(nix build nixpkgs#mbedtls --no-link --print-out-paths 2>/dev/null || true)"
+    if [[ -n "${MDEV}" ]]; then
+        MBEDTLS_CFLAGS+=(-DHAVE_MBEDTLS=1 "-I${MDEV}/include")
+        MBEDTLS_LIBS+=("-L${MDEV}/lib" "-Wl,-rpath,${MDEV}/lib" -lmbedtls -lmbedx509 -lmbedcrypto)
+    fi
+fi
+
+# 2. Compile ONLY core firmware modules with --coverage (test files are NOT instrumented)
+CORE_OBJS=()
+CORE_GCNOS=()
+for src in "${PROJECT_ROOT}"/components/modem_core/src/*.c; do
+    base="$(basename "${src}" .c)"
+    "${CC_BIN}" -std=c11 -Wall -Wextra -Werror -O0 --coverage \
+        "${MBEDTLS_CFLAGS[@]}" \
+        -I"${PROJECT_ROOT}/components/modem_core/include" \
+        -c "${src}" -o "${base}.o"
+    CORE_OBJS+=("${base}.o")
+    CORE_GCNOS+=("${base}.gcno")
+done
+
 # 3. Compile the test driver WITHOUT --coverage so tests are excluded from metrics
 "${CC_BIN}" -std=c11 -Wall -Wextra -Werror -O0 \
     "${SPANDSP_CFLAGS[@]}" \
+    "${MBEDTLS_CFLAGS[@]}" \
     -I"${PROJECT_ROOT}/components/modem_core/include" \
     -c "${PROJECT_ROOT}/tests/test_modem_core.c" -o test_modem_core.o
 
 # 4. Link and execute the test suite
-"${CC_BIN}" --coverage "${CORE_OBJS[@]}" test_modem_core.o "${SPANDSP_LIBS[@]}" -lm -o test_modem_core
+"${CC_BIN}" --coverage "${CORE_OBJS[@]}" test_modem_core.o "${SPANDSP_LIBS[@]}" "${MBEDTLS_LIBS[@]}" -lm -o test_modem_core
 ./test_modem_core
 
 # 4. Run gcov on core modules only
