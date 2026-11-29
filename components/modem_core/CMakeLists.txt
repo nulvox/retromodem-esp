@@ -5,7 +5,11 @@ idf_component_register(
         "src/modem_escape.c"
         "src/modem_telnet.c"
         "src/modem_pacer.c"
+        "src/modem_tls.c"
+        "src/modem_oled.c"
         "src/modem_session.c"
     INCLUDE_DIRS
         "include"
+    REQUIRES
+        mbedtls
 )

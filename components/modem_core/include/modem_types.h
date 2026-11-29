@@ -104,8 +104,11 @@ typedef struct {
     bool            telnet_mode;        /* AT$NET=0|1  (default: true) */
     bool            eu_call_progress;   /* false=North America (350+440Hz), true=EU (425Hz) */
     bool            auto_baud;          /* AT$ABAUD=0|1 (default: false) */
-    bool            pnp_enabled;        /* AT$PNP=0|1  (default: true) */
-    uint16_t        listen_port;        /* AT$LISTEN   (default: 23) */
+    bool            pnp_enabled;        /* AT$PNP=0|1   (default: true) */
+    bool            tls_enabled;        /* AT$TLS=0|1   (default: false) */
+    bool            tls_verify;         /* AT$TLSVFY=0|1 (default: false) */
+    modem_port_t    port_mode;          /* AT$PORT=AUTO|RS232|USB (default: AUTO) */
+    uint16_t        listen_port;        /* AT$LISTEN    (default: 23) */
     uint32_t        dte_baud;           /* RS-232 UART baud rate (default: 115200) */
     uint8_t         sregs[MODEM_SREG_COUNT];
 } modem_profile_t;

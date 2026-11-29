@@ -38,10 +38,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install SpanDSP telecom reference library
+      - name: Install SpanDSP telecom reference & Mbed TLS libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libspandsp-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libspandsp-dev libmbedtls-dev pkg-config
 
       - name: Run unit tests, ASan/UBSan checks, coverage gate (>=95%) & WAV synthesis
         run: |

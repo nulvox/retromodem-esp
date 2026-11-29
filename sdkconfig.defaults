@@ -18,3 +18,7 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 
 # NVS Flash for modem profiles (0 & 1), S-registers, Wi-Fi credentials, and 10-slot phonebook
 CONFIG_NVS_ENCRYPTION=n
+
+# mbedTLS Root CA Certificate Bundle for ATDTS strict verification (AT$TLSVFY=1)
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y

@@ -12,4 +12,6 @@ idf_component_register(
         esp_event
         nvs_flash
         lwip
+        mbedtls
+        esp_rom
 )

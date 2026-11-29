@@ -12,7 +12,7 @@ typedef struct modem_at_s modem_at_t;
 /* Platform callbacks invoked by the AT command engine */
 typedef struct {
     void (*emit_tx)(void *user_ctx, const char *data, size_t len);
-    bool (*on_dial)(void *user_ctx, const char *host, uint16_t port, bool pulse_dial, bool raw_override);
+    bool (*on_dial)(void *user_ctx, const char *host, uint16_t port, bool pulse_dial, bool raw_override, bool tls_override);
     bool (*on_answer)(void *user_ctx);
     void (*on_hangup)(void *user_ctx, bool off_hook);
     bool (*on_return_online)(void *user_ctx);
@@ -63,6 +63,7 @@ void modem_at_emit_result(modem_at_t *at, modem_result_t res, uint32_t connect_b
 modem_modulation_t modem_at_get_modulation(const modem_at_t *at);
 uint32_t           modem_at_get_target_bps(const modem_at_t *at);
 const char        *modem_modulation_name(modem_modulation_t mod);
+const char        *modem_port_name(modem_port_t port);
 
 #ifdef __cplusplus
 }

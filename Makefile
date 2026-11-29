@@ -36,6 +36,31 @@ SPANDSP_LIBS := $(shell \
 		fi; \
 	fi)
 
+# Auto-detect Mbed TLS (pkg-config, /usr/include/mbedtls/ssl.h, or Nix store) for TLS host tests
+MBEDTLS_CFLAGS := $(shell \
+	if pkg-config --exists mbedtls 2>/dev/null; then \
+		echo "-DHAVE_MBEDTLS=1 $$(pkg-config --cflags mbedtls)"; \
+	elif [ -f /usr/include/mbedtls/ssl.h ]; then \
+		echo "-DHAVE_MBEDTLS=1"; \
+	elif command -v nix >/dev/null 2>&1; then \
+		MDEV=$$(nix build nixpkgs\#mbedtls --no-link --print-out-paths 2>/dev/null || true); \
+		if [ -n "$$MDEV" ]; then \
+			echo "-DHAVE_MBEDTLS=1 -I$$MDEV/include"; \
+		fi; \
+	fi)
+
+MBEDTLS_LIBS := $(shell \
+	if pkg-config --exists mbedtls 2>/dev/null; then \
+		pkg-config --libs mbedtls mbedx509 mbedcrypto; \
+	elif [ -f /usr/include/mbedtls/ssl.h ]; then \
+		echo "-lmbedtls -lmbedx509 -lmbedcrypto"; \
+	elif command -v nix >/dev/null 2>&1; then \
+		MLIB=$$(nix build nixpkgs\#mbedtls --no-link --print-out-paths 2>/dev/null || true); \
+		if [ -n "$$MLIB" ]; then \
+			echo "-L$$MLIB/lib -Wl,-rpath,$$MLIB/lib -lmbedtls -lmbedx509 -lmbedcrypto"; \
+		fi; \
+	fi)
+
 .PHONY: all test test-sanitize coverage wav firmware flash qemu-test nix-test nix-firmware nix-flash nix-qemu-test container-build container-flash clean
 
 all: test
@@ -44,10 +69,10 @@ test: tests/test_modem_core
 	./tests/test_modem_core
 
 tests/test_modem_core: $(CORE_SRC) tests/test_modem_core.c
-	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) -lm -o $@
+	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) $(MBEDTLS_CFLAGS) $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) $(MBEDTLS_LIBS) -lm -o $@
 
 test-sanitize: $(CORE_SRC) tests/test_modem_core.c
-	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) -g -fsanitize=address,undefined -fno-sanitize-recover=all $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) -lm -o tests/test_modem_core_san
+	$(CC) $(CFLAGS) $(SPANDSP_CFLAGS) $(MBEDTLS_CFLAGS) -g -fsanitize=address,undefined -fno-sanitize-recover=all $(CORE_SRC) tests/test_modem_core.c $(SPANDSP_LIBS) $(MBEDTLS_LIBS) -lm -o tests/test_modem_core_san
 	./tests/test_modem_core_san
 	rm -f tests/test_modem_core_san
 

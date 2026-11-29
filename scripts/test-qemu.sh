@@ -267,19 +267,27 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
             ],
         )
 
-        # 3b. Verify Win95/OS2 Data Class & DTE Baud rate commands (Issues #4 & #8)
+        # 3b. Verify Win95/OS2 Data Class, DTE Baud rate, Dual-Port Mux & TLS commands (Issues #4, #6, #8, #9)
         send_at_expect(sock, "AT+FCLASS=?", ["0", "OK"])
         send_at_expect(sock, "AT#CLS=?", ["0", "OK"])
         send_at_expect(sock, "AT$BAUD=38400$BAUD?", ["38400", "OK"])
         send_at_expect(sock, "AT$BAUD=115200", ["OK"])
+        send_at_expect(sock, "AT$PORT?", ["AUTO", "OK"])
+        send_at_expect(sock, "AT$PORT=RS232$PORT?", ["RS232", "OK"])
+        send_at_expect(sock, "AT$PORT=AUTO$PORT?", ["AUTO", "OK"])
+        send_at_expect(sock, "AT$TLS=1$TLSVFY=1$TLS?$TLSVFY?", ["1", "OK"])
+        send_at_expect(sock, "AT$TLS=0$TLSVFY=0$TLS?$TLSVFY?", ["0", "OK"])
 
         # 4. Exercise Core 0 -> Core 1 audio_cmd_q + 24 kHz DSP rendering + GDMA buffer preloading:
         #    (a) ATH1 off-hook relay click + continuous dial tone -> ATH0 on-hook
         send_at_expect(sock, "ATH1", ["OK"])
         time.sleep(0.10)
         send_at_expect(sock, "ATH0", ["OK"])
-        #    (b) ATDT outbound DTMF dialing sequence -> keypress abort -> NO CARRIER
+        #    (b) ATDT & ATDTS outbound DTMF dialing sequence -> keypress abort -> NO CARRIER
         sock.sendall(b"ATDT 127.0.0.1:23\r")
+        time.sleep(0.15)
+        send_at_expect(sock, " ", ["NO CARRIER"])
+        sock.sendall(b"ATDTS 127.0.0.1:992\r")
         time.sleep(0.15)
         send_at_expect(sock, " ", ["NO CARRIER"])
 
