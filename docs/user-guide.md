@@ -111,3 +111,26 @@ You can adjust the speaker volume or mute it at any time:
 | **Enable/disable classic `AT` auto-baud & Legacy Serial PnP ID** | `AT$ABAUD=0\|1` / `AT$PNP=0\|1` |
 | **Windows 95/98 & OS/2 Warp data-modem class queries** | `AT+FCLASS=?`, `AT+FCLASS=0`, `AT#CLS=?`, `AT+GCI?` |
 | **Preview handshake sounds as `.wav` files on your PC** | Run `make wav` in the project folder |
+
+---
+
+## 6. S-Register Reference
+
+Query any S-register with `ATS<n>?` or set it with `ATS<n>=<value>`:
+
+| Register | Default | Function |
+| :---: | :---: | :--- |
+| `S0` | `0` | Rings before Auto-Answer (`0` = auto-answer disabled) |
+| `S1` | `0` | Incoming ring counter |
+| `S2` | `43` (`'+'`) | TIES escape sequence character (`>127` disables `+++` escape) |
+| `S3` | `13` (`CR`) | Command line termination character |
+| `S4` | `10` (`LF`) | Response line feed character |
+| `S5` | `8` (`BS`) | Command line backspace character |
+| `S6` | `2` | Wait time for dial tone (seconds) |
+| `S7` | `60` | Wait time for carrier completion / TCP connect timeout (seconds) |
+| `S8` | `2` | Duration of `,` dial pause modifier (seconds) |
+| `S9` | `6` | Carrier detect response time (`0.1s` units) |
+| `S10` | `14` | Carrier loss disconnect delay (`0.1s` units) |
+| `S11` | `70` | DTMF tone duration and inter-digit spacing (milliseconds) |
+| `S12` | `50` | Escape Prompt Delay (`+++`) guard time in `20 ms` units (`50` = `1000 ms`) |
+| `S37` | `13` | Desired DCE connection speed & modulation (`0`/`14`=56k V.90, `1`=300 Bell 103, `2`=300 V.21, `3`=1200 Bell 212A, `4`=1200 V.22, `5`=2400 V.22bis, `6`=4800 V.32, `9`=9600 V.32, `10`=14400 V.32bis, `12`=28800 V.34, `13`=33600 V.34) |

@@ -28,5 +28,5 @@ Whether you just want to try the firmware on a bare board, dial into your first 
 - **[Hardware & Wiring Guide](docs/hardware.md)**  
   The parts list and pin connections for wiring up the speaker amplifier, RS-232 serial port, status lights, and OLED screen.
 
-- **[Engineering & Architecture Plan](plan.md)**  
+- **[Engineering & DSP Architecture](docs/architecture.md)**  
   For the curious and the builders who want to look under the hood: how the 24 kHz DSP audio synthesizer, ITU-T/Bell handshake state machines, RS-232 signaling, and dual-core firmware work.
