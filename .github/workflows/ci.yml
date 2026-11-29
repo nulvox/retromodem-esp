@@ -49,3 +49,36 @@ jobs:
           make test-sanitize
           make coverage
           make wav
+
+  qemu-emulation:
+    name: ESP32-S3 Firmware Build & QEMU Full-Image Emulation
+    needs: [ zizmor, unit-tests ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: docker.io/espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build ESP32-S3 merged 8MB flash image & run QEMU emulation suite
+        run: |
+          . /opt/esp/idf/export.sh
+          command -v qemu-system-xtensa >/dev/null 2>&1 || python3 /opt/esp/idf/tools/idf_tools.py install qemu-xtensa
+          idf.py set-target esp32s3
+          idf.py build
+          mkdir -p dist
+          cp -f build/retromodem_esp.bin dist/
+          cp -f build/retromodem_esp.elf dist/
+          cp -f build/bootloader/bootloader.bin dist/
+          cp -f build/partition_table/partition-table.bin dist/
+          cp -f build/flash_args dist/
+          (cd build && esptool.py --chip esp32s3 merge_bin \
+            --fill-flash-size 8MB \
+            -o ../dist/retromodem_esp_merged.bin \
+            @flash_args)
+          ./scripts/test-qemu.sh

@@ -36,7 +36,7 @@ SPANDSP_LIBS := $(shell \
 		fi; \
 	fi)
 
-.PHONY: all test test-sanitize coverage wav firmware flash nix-test nix-firmware nix-flash container-build container-flash clean
+.PHONY: all test test-sanitize coverage wav firmware flash qemu-test nix-test nix-firmware nix-flash nix-qemu-test container-build container-flash clean
 
 all: test
 
@@ -73,7 +73,11 @@ firmware: test
 	cp -f build/bootloader/bootloader.bin "$(OUT_DIR)/"
 	cp -f build/partition_table/partition-table.bin "$(OUT_DIR)/"
 	cp -f build/flash_args "$(OUT_DIR)/"
-	(cd build && esptool.py --chip esp32s3 merge_bin -o "$(OUT_DIR)/retromodem_esp_merged.bin" @flash_args)
+	(cd build && esptool.py --chip esp32s3 merge_bin --fill-flash-size 8MB -o "$(OUT_DIR)/retromodem_esp_merged.bin" @flash_args)
+
+# Boot the merged 8 MB ESP32-S3 flash image in Espressif's QEMU and verify UART1 AT commands & NVS persistence
+qemu-test:
+	OUT_DIR="$(OUT_DIR)" ./scripts/test-qemu.sh
 
 # Reproducible Nix Flake builds & flashing (no manual toolchain install needed)
 nix-test:
@@ -84,6 +88,9 @@ nix-firmware:
 
 nix-flash:
 	OUT_DIR="$(OUT_DIR)" nix run .#flash
+
+nix-qemu-test:
+	OUT_DIR="$(OUT_DIR)" nix run .#qemu-test
 
 # OCI-compliant container build & flashing (auto-detects Podman or Docker)
 container-build:

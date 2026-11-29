@@ -64,11 +64,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Render handshake WAV previews & build ESP32-S3 firmware
+      - name: Render handshake WAV previews, build ESP32-S3 firmware & verify in QEMU
         run: |
           make test
           make wav
           . /opt/esp/idf/export.sh
+          command -v qemu-system-xtensa >/dev/null 2>&1 || python3 /opt/esp/idf/tools/idf_tools.py install qemu-xtensa
           idf.py set-target esp32s3
           idf.py build
           mkdir -p dist
@@ -78,8 +79,10 @@ jobs:
           cp -f build/partition_table/partition-table.bin dist/
           cp -f build/flash_args dist/
           (cd build && esptool.py --chip esp32s3 merge_bin \
+            --fill-flash-size 8MB \
             -o ../dist/retromodem_esp_merged.bin \
             @flash_args)
+          ./scripts/test-qemu.sh
           cp -f handshake_*.wav dist/
           (cd dist && sha256sum *.bin *.elf *.wav > SHA256SUMS.txt)
           ls -lh dist/
