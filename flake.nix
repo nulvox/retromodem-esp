@@ -99,10 +99,31 @@
               cp -f "$BUILD_DIR/partition_table/partition-table.bin" "$OUT_DIR/"
               cp -f "$BUILD_DIR/flash_args" "$OUT_DIR/"
               (cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin \
+                --fill-flash-size 8MB \
                 -o "$OUT_DIR/retromodem_esp_merged.bin" \
                 @flash_args)
               echo "==> Artifacts written to $OUT_DIR:"
               ls -lh "$OUT_DIR"
+            '';
+          };
+
+          # Helper script to boot the merged 8 MB ESP32-S3 image in Espressif's QEMU fork
+          qemu-tester = pkgs.writeShellApplication {
+            name = "retromodem-qemu-test";
+            runtimeInputs = [
+              pkgs.qemu-esp32
+              pkgs.python3
+              pkgs.coreutils
+            ];
+            text = ''
+              set -euo pipefail
+              OUT_DIR="''${OUT_DIR:-$PWD/dist}"
+              FIRMWARE_BIN="''${FIRMWARE:-$OUT_DIR/retromodem_esp_merged.bin}"
+              if [[ ! -f "$FIRMWARE_BIN" ]]; then
+                echo "==> No firmware binary found at $FIRMWARE_BIN; building now..."
+                OUT_DIR="$OUT_DIR" "${firmware-builder}/bin/retromodem-build-firmware"
+              fi
+              FIRMWARE="$FIRMWARE_BIN" ./scripts/test-qemu.sh
             '';
           };
 
@@ -150,7 +171,7 @@
         in
         {
           default = host-tools;
-          inherit host-tools firmware-builder firmware-flasher;
+          inherit host-tools firmware-builder firmware-flasher qemu-tester;
         });
 
       checks = forAllSystems (system: {
@@ -165,6 +186,10 @@
         flash = {
           type = "app";
           program = "${self.packages.${system}.firmware-flasher}/bin/retromodem-flash";
+        };
+        qemu-test = {
+          type = "app";
+          program = "${self.packages.${system}.qemu-tester}/bin/retromodem-qemu-test";
         };
       });
 
@@ -181,6 +206,7 @@
             name = "retromodem-esp32s3-dev";
             buildInputs = [
               pkgs.esp-idf-esp32s3
+              pkgs.qemu-esp32
               pkgs.cmake
               pkgs.ninja
               pkgs.gcc
@@ -196,6 +222,7 @@
               echo "  - Run 'make test'            for host DSP & protocol unit tests"
               echo "  - Run 'make wav'             to render sample ITU-T handshake WAVs"
               echo "  - Run 'make nix-firmware'    to build ESP32-S3 firmware to ./dist"
+              echo "  - Run 'make qemu-test'       to run ESP32-S3 QEMU full-image emulation tests"
               echo "  - Run 'make nix-flash'       to flash the ESP32-S3 over USB"
               echo "  - Run 'make container-build' to build in OCI container (Podman/Docker)"
               echo "  - Run 'make container-flash' to flash via OCI container (Podman/Docker)"

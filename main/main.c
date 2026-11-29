@@ -15,8 +15,11 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#include "soc/i2s_struct.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -32,9 +35,16 @@ static const char *TAG = "retromodem";
 #define I2S_DMA_BLOCK_SAMPLES   256
 
 typedef struct {
+    bool    is_rx;
+    uint8_t byte;
+} fsk_byte_msg_t;
+
+typedef struct {
     modem_session_t     session;
     QueueHandle_t       audio_cmd_q;
+    QueueHandle_t       fsk_byte_q;
     volatile bool       audio_seq_done;
+    bool                wifi_ready;
 } esp32_modem_hw_t;
 
 static esp32_modem_hw_t g_hw;
@@ -131,6 +141,19 @@ static void hal_audio_cmd(void *ctx, const audio_cmd_t *cmd)
     xQueueSend(hw->audio_cmd_q, cmd, 0);
 }
 
+static void hal_fsk_push_byte(void *ctx, bool is_rx, uint8_t byte)
+{
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)ctx;
+    if (!hw || !hw->fsk_byte_q) {
+        return;
+    }
+    fsk_byte_msg_t msg = {
+        .is_rx = is_rx,
+        .byte  = byte
+    };
+    xQueueSend(hw->fsk_byte_q, &msg, 0);
+}
+
 static bool hal_save_profile(void *ctx, uint8_t idx, const modem_profile_t *prof)
 {
     (void)ctx;
@@ -170,9 +193,119 @@ static bool hal_save_phonebook(void *ctx, uint8_t slot, const char *entry)
     return (err == ESP_OK);
 }
 
+static void hal_load_all_phonebook(modem_at_t *at)
+{
+    nvs_handle_t h;
+    if (!at || nvs_open("modem", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    for (unsigned slot = 0; slot < MODEM_PHONEBOOK_SLOTS; slot++) {
+        char key[16];
+        snprintf(key, sizeof(key), "pb_%u", slot);
+        size_t len = sizeof(at->phonebook[slot]);
+        if (nvs_get_str(h, key, at->phonebook[slot], &len) != ESP_OK) {
+            at->phonebook[slot][0] = '\0';
+        }
+    }
+    nvs_close(h);
+}
+
+static void hal_save_wifi_creds(const char *ssid, const char *password)
+{
+    nvs_handle_t h;
+    if (nvs_open("modem", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    (void)nvs_set_str(h, "wifi_ssid", ssid ? ssid : "");
+    (void)nvs_set_str(h, "wifi_pass", password ? password : "");
+    (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+static bool hal_load_wifi_creds(modem_at_t *at)
+{
+    nvs_handle_t h;
+    if (!at || nvs_open("modem", NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t ssid_len = sizeof(at->wifi_ssid);
+    size_t pass_len = sizeof(at->wifi_pass);
+    esp_err_t e1 = nvs_get_str(h, "wifi_ssid", at->wifi_ssid, &ssid_len);
+    esp_err_t e2 = nvs_get_str(h, "wifi_pass", at->wifi_pass, &pass_len);
+    nvs_close(h);
+    if (e1 != ESP_OK) {
+        at->wifi_ssid[0] = '\0';
+    }
+    if (e2 != ESP_OK) {
+        at->wifi_pass[0] = '\0';
+    }
+    return (e1 == ESP_OK && at->wifi_ssid[0] != '\0');
+}
+
+static void wifi_event_handler(void *arg,
+                               esp_event_base_t event_base,
+                               int32_t event_id,
+                               void *event_data)
+{
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)arg;
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        hw->session.wifi_connected = false;
+        hw->session.wifi_ip_str[0] = '\0';
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
+        snprintf(hw->session.wifi_ip_str, sizeof(hw->session.wifi_ip_str),
+                 IPSTR, IP2STR(&ev->ip_info.ip));
+        hw->session.wifi_connected = true;
+    }
+}
+
+static void hw_wifi_init(esp32_modem_hw_t *hw)
+{
+    /*
+     * Under QEMU (`-machine esp32s3`), the 2.4 GHz RF/BB PHY (`esp_wifi_start()` -> `phy_init`)
+     * and I2S0 (`I2S0.date.date == 0`) are unimplemented in hardware emulation. Skip RF PHY
+     * calibration when running in QEMU so `app_main()` proceeds immediately to GPIO/UART/DSP.
+     */
+    if (I2S0.date.date == 0) {
+        ESP_LOGW(TAG, "Emulated ESP32-S3 detected (no RF PHY/I2S MMIO); skipping esp_wifi_start");
+        return;
+    }
+    if (esp_netif_init() != ESP_OK) {
+        return;
+    }
+    if (esp_event_loop_create_default() != ESP_OK) {
+        return;
+    }
+    (void)esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&cfg) != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi hardware unavailable (emulated environment); continuing offline");
+        return;
+    }
+
+    (void)esp_event_handler_instance_register(WIFI_EVENT,
+                                              ESP_EVENT_ANY_ID,
+                                              &wifi_event_handler,
+                                              hw,
+                                              NULL);
+    (void)esp_event_handler_instance_register(IP_EVENT,
+                                              IP_EVENT_STA_GOT_IP,
+                                              &wifi_event_handler,
+                                              hw,
+                                              NULL);
+    if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK) {
+        hw->wifi_ready = true;
+    }
+}
+
 static bool hal_wifi_connect(void *ctx, const char *ssid, const char *password)
 {
-    (void)ctx;
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)ctx;
+    hal_save_wifi_creds(ssid, password);
+    if (!hw || !hw->wifi_ready) {
+        return true;
+    }
     wifi_config_t wifi_cfg;
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
     strncpy((char *)wifi_cfg.sta.ssid, ssid, sizeof(wifi_cfg.sta.ssid) - 1);
@@ -193,39 +326,66 @@ static void dsp_audio_task(void *arg)
 
     modem_dsp_init(&dsp);
 
+    /*
+     * Probe the ESP32-S3 I2S0 silicon version register (`I2S0.date.date`, default 0x2009070).
+     * Under QEMU (`-machine esp32s3`), the I2S0 MMIO block is unimplemented (reads 0) and
+     * `i2s_channel_enable()` would spin forever waiting for `I2S0.tx_conf.tx_update` to self-clear.
+     * Falling back to software tick pacing when `I2S0.date.date == 0` lets Core 1 run the real
+     * 24 kHz DSP synthesizer and complete call-progress / handshake sequences under QEMU.
+     */
+    const bool i2s_hw_present = (I2S0.date.date != 0);
     i2s_chan_handle_t tx_chan = NULL;
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num  = 6;
-    chan_cfg.dma_frame_num = I2S_DMA_BLOCK_SAMPLES;
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, NULL));
 
-    i2s_std_config_t std_cfg = {
-        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MODEM_DSP_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = MODEM_PIN_I2S_BCLK,
-            .ws   = MODEM_PIN_I2S_WS,
-            .dout = MODEM_PIN_I2S_DOUT,
-            .din  = I2S_GPIO_UNUSED,
-            .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
-        }
-    };
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
+    if (i2s_hw_present) {
+        i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+        chan_cfg.dma_desc_num  = 6;
+        chan_cfg.dma_frame_num = I2S_DMA_BLOCK_SAMPLES;
+        ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, NULL));
 
-    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started");
+        i2s_std_config_t std_cfg = {
+            .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MODEM_DSP_SAMPLE_RATE),
+            .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+            .gpio_cfg = {
+                .mclk = I2S_GPIO_UNUSED,
+                .bclk = MODEM_PIN_I2S_BCLK,
+                .ws   = MODEM_PIN_I2S_WS,
+                .dout = MODEM_PIN_I2S_DOUT,
+                .din  = I2S_GPIO_UNUSED,
+                .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
+            }
+        };
+        ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
+    }
+
+    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started (%s)",
+             i2s_hw_present ? "I2S0 DMA" : "software timer pacing");
+
+    const TickType_t sw_block_ticks =
+        pdMS_TO_TICKS((I2S_DMA_BLOCK_SAMPLES * 1000) / MODEM_DSP_SAMPLE_RATE);
 
     while (1) {
         audio_cmd_t cmd;
         while (xQueueReceive(hw->audio_cmd_q, &cmd, 0) == pdTRUE) {
             modem_dsp_apply_command(&dsp, &cmd);
         }
+        fsk_byte_msg_t fsk_msg;
+        while (xQueueReceive(hw->fsk_byte_q, &fsk_msg, 0) == pdTRUE) {
+            if (fsk_msg.is_rx) {
+                modem_dsp_push_fsk_rx_byte(&dsp, fsk_msg.byte);
+            } else {
+                modem_dsp_push_fsk_tx_byte(&dsp, fsk_msg.byte);
+            }
+        }
         modem_dsp_render(&dsp, pcm_buf, I2S_DMA_BLOCK_SAMPLES);
         hw->audio_seq_done = modem_dsp_is_sequence_done(&dsp);
 
-        size_t bytes_written = 0;
-        i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf), &bytes_written, portMAX_DELAY);
+        if (tx_chan) {
+            size_t bytes_written = 0;
+            i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf), &bytes_written, portMAX_DELAY);
+        } else {
+            vTaskDelay(sw_block_ticks > 0 ? sw_block_ticks : 1);
+        }
     }
 }
 
@@ -264,17 +424,28 @@ void app_main(void)
 
     memset(&g_hw, 0, sizeof(g_hw));
     g_hw.audio_cmd_q = xQueueCreate(8, sizeof(audio_cmd_t));
+    g_hw.fsk_byte_q  = xQueueCreate(MODEM_DSP_FSK_FIFO_SIZE, sizeof(fsk_byte_msg_t));
 
     modem_session_hal_t hal = {
         .serial_tx      = hal_serial_tx,
         .audio_cmd      = hal_audio_cmd,
+        .fsk_push_byte  = hal_fsk_push_byte,
         .save_profile   = hal_save_profile,
         .load_profile   = hal_load_profile,
         .save_phonebook = hal_save_phonebook,
         .wifi_connect   = hal_wifi_connect
     };
     modem_session_init(&g_hw.session, &hal, &g_hw);
-    hal_load_profile(&g_hw, 0, &g_hw.session.at.active);
+    if (hal_load_profile(&g_hw, 0, &g_hw.session.at.stored[0])) {
+        g_hw.session.at.active = g_hw.session.at.stored[0];
+    }
+    (void)hal_load_profile(&g_hw, 1, &g_hw.session.at.stored[1]);
+    hal_load_all_phonebook(&g_hw.session.at);
+
+    hw_wifi_init(&g_hw);
+    if (hal_load_wifi_creds(&g_hw.session.at) && g_hw.wifi_ready) {
+        (void)hal_wifi_connect(&g_hw, g_hw.session.at.wifi_ssid, g_hw.session.at.wifi_pass);
+    }
 
     hw_gpio_init();
     hw_uart_init(g_hw.session.at.active.dte_baud);
