@@ -112,6 +112,7 @@ FATAL_PATTERNS = [
     "IllegalInstruction",
     "CORRUPT HEAP",
     "assert failed:",
+    "DSP real-time budget exceeded",
 ]
 
 
@@ -267,8 +268,12 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
             ],
         )
 
-        # 4. Exercise Core 0 -> Core 1 audio_cmd_q + 24 kHz DSPDTMF rendering during ATDT
-        #    and verify keypress abort returns NO CARRIER cleanly
+        # 4. Exercise Core 0 -> Core 1 audio_cmd_q + 24 kHz DSP rendering + GDMA buffer preloading:
+        #    (a) ATH1 off-hook relay click + continuous dial tone -> ATH0 on-hook
+        send_at_expect(sock, "ATH1", ["OK"])
+        time.sleep(0.10)
+        send_at_expect(sock, "ATH0", ["OK"])
+        #    (b) ATDT outbound DTMF dialing sequence -> keypress abort -> NO CARRIER
         sock.sendall(b"ATDT 127.0.0.1:23\r")
         time.sleep(0.15)
         send_at_expect(sock, " ", ["NO CARRIER"])

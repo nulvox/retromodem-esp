@@ -16,6 +16,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "soc/i2s_struct.h"
+#include "esp_cpu.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -361,15 +362,28 @@ static void dsp_audio_task(void *arg)
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+
+    /*
+     * Preload the initial zeroed PCM block into the allocated GDMA descriptor ring (`desc[0]->buf`)
+     * while the channel is in `I2S_CHAN_STATE_READY`, verifying DMA buffer alignment and cache sync
+     * on both real ESP32-S3 silicon and QEMU before enabling the channel.
+     */
+    size_t preloaded_bytes = 0;
+    ESP_ERROR_CHECK(i2s_channel_preload_data(tx_chan, pcm_buf, sizeof(pcm_buf), &preloaded_bytes));
     if (i2s_hw_present) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
     }
 
-    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started (%s)",
-             i2s_hw_present ? "I2S0 DMA" : "software timer pacing");
+    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started (%s, preloaded=%uB, stack_free=%uB)",
+             i2s_hw_present ? "I2S0 DMA" : "software timer pacing",
+             (unsigned)preloaded_bytes,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
 
     const TickType_t sw_block_ticks =
         pdMS_TO_TICKS((I2S_DMA_BLOCK_SAMPLES * 1000) / MODEM_DSP_SAMPLE_RATE);
+    /* 256 samples @ 24 kHz = 10.67 ms = 2,560,000 cycles at 240 MHz */
+    const uint32_t realtime_budget_cycles =
+        (uint32_t)(((uint64_t)I2S_DMA_BLOCK_SAMPLES * 240000000ULL) / MODEM_DSP_SAMPLE_RATE);
 
     while (1) {
         audio_cmd_t cmd;
@@ -384,13 +398,23 @@ static void dsp_audio_task(void *arg)
                 modem_dsp_push_fsk_tx_byte(&dsp, fsk_msg.byte);
             }
         }
+        uint32_t c0 = (uint32_t)esp_cpu_get_cycle_count();
         modem_dsp_render(&dsp, pcm_buf, I2S_DMA_BLOCK_SAMPLES);
+        uint32_t render_cycles = (uint32_t)esp_cpu_get_cycle_count() - c0;
+        if (render_cycles > realtime_budget_cycles) {
+            ESP_LOGE(TAG, "DSP real-time budget exceeded: %u > %u cycles",
+                     (unsigned)render_cycles, (unsigned)realtime_budget_cycles);
+        }
         hw->audio_seq_done = modem_dsp_is_sequence_done(&dsp);
 
+        size_t bytes_written = 0;
         if (i2s_hw_present) {
-            size_t bytes_written = 0;
-            i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf), &bytes_written, portMAX_DELAY);
+            ESP_ERROR_CHECK(i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf),
+                                              &bytes_written, portMAX_DELAY));
         } else {
+            /* Exercise GDMA descriptor buffer write in READY state, then pace at 24 kHz frame rate */
+            ESP_ERROR_CHECK(i2s_channel_preload_data(tx_chan, pcm_buf, sizeof(pcm_buf),
+                                                     &bytes_written));
             vTaskDelay(sw_block_ticks > 0 ? sw_block_ticks : 1);
         }
     }
