@@ -169,7 +169,8 @@ static void hw_uart_init(uint32_t baud_rate)
                  UART_PIN_NO_CHANGE);
 
     /* Attach start-bit pulse-width edge ISR on MODEM_PIN_RS232_TXD_IN (GPIO18) for AT$ABAUD=1 */
-    if (gpio_install_isr_service(0) == ESP_OK || true) {
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
         (void)gpio_set_intr_type(MODEM_PIN_RS232_TXD_IN, GPIO_INTR_ANYEDGE);
         (void)gpio_isr_handler_add(MODEM_PIN_RS232_TXD_IN, rxd_autobaud_isr_handler, &g_hw);
     }
