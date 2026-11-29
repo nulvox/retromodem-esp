@@ -46,6 +46,7 @@ struct modem_at_s {
 void modem_profile_load_factory(modem_profile_t *prof);
 void modem_apply_dip_switches(modem_profile_t *prof, uint8_t sw_mask);
 bool modem_is_valid_dte_baud(uint32_t baud);
+uint32_t modem_autobaud_detect_from_pulse_us(uint32_t low_pulse_us);
 size_t modem_format_legacy_pnp_id(char *out_buf, size_t buf_max);
 void modem_at_init(modem_at_t *at, const modem_at_callbacks_t *cb, void *user_ctx);
 

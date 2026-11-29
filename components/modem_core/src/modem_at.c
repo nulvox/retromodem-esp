@@ -36,6 +36,33 @@ bool modem_is_valid_dte_baud(uint32_t baud)
     }
 }
 
+uint32_t modem_autobaud_detect_from_pulse_us(uint32_t low_pulse_us)
+{
+    /*
+     * In 8N1 ASCII, 'A' (0x41 = 0b01000001) and 'a' (0x61 = 0b01100001) both have LSB (bit 0) = 1.
+     * Thus the start bit (logic 0) is immediately followed by bit 0 (logic 1), producing an
+     * isolated low pulse of exactly 1 bit-period: T_bit = 1,000,000 / baud (in microseconds).
+     * Match against the 10 supported DTE baud rates within a +/- 18% tolerance window.
+     */
+    static const uint32_t rates[] = {
+        300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400
+    };
+    if (low_pulse_us < 3 || low_pulse_us > 4000) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        /* Target pulse in nanoseconds to avoid integer truncation at 115200/230400 */
+        uint32_t nominal_ns = 1000000000u / rates[i];
+        uint32_t min_ns     = (nominal_ns * 82u) / 100u;
+        uint32_t max_ns     = (nominal_ns * 118u) / 100u;
+        uint32_t meas_ns    = low_pulse_us * 1000u;
+        if (meas_ns >= min_ns && meas_ns <= max_ns) {
+            return rates[i];
+        }
+    }
+    return 0;
+}
+
 void modem_apply_dip_switches(modem_profile_t *prof, uint8_t sw_mask)
 {
     if (!prof) {

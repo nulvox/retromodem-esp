@@ -65,12 +65,32 @@ typedef struct {
     QueueHandle_t           fsk_byte_q;
     volatile bool           audio_seq_done;
     bool                    wifi_ready;
+    uint32_t                wifi_backoff_sec;
+    uint64_t                wifi_retry_at_us;
     i2c_master_bus_handle_t i2c_bus;
     i2c_master_dev_handle_t dip_dev;
     bool                    dip_present;
+    volatile uint64_t       autobaud_fall_us;
+    volatile uint32_t       autobaud_pulse_us;
 } esp32_modem_hw_t;
 
 static esp32_modem_hw_t g_hw;
+
+static void IRAM_ATTR rxd_autobaud_isr_handler(void *arg)
+{
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)arg;
+    uint64_t now = (uint64_t)esp_timer_get_time();
+    int level = gpio_get_level(MODEM_PIN_RS232_TXD_IN);
+    if (level == 0) {
+        hw->autobaud_fall_us = now;
+    } else if (hw->autobaud_fall_us != 0) {
+        uint64_t width = now - hw->autobaud_fall_us;
+        hw->autobaud_fall_us = 0;
+        if (width >= 3 && width <= 4000 && hw->autobaud_pulse_us == 0) {
+            hw->autobaud_pulse_us = (uint32_t)width;
+        }
+    }
+}
 
 static void hw_gpio_init(void)
 {
@@ -147,6 +167,12 @@ static void hw_uart_init(uint32_t baud_rate)
                  MODEM_PIN_RS232_TXD_IN,
                  UART_PIN_NO_CHANGE,
                  UART_PIN_NO_CHANGE);
+
+    /* Attach start-bit pulse-width edge ISR on MODEM_PIN_RS232_TXD_IN (GPIO18) for AT$ABAUD=1 */
+    if (gpio_install_isr_service(0) == ESP_OK || true) {
+        (void)gpio_set_intr_type(MODEM_PIN_RS232_TXD_IN, GPIO_INTR_ANYEDGE);
+        (void)gpio_isr_handler_add(MODEM_PIN_RS232_TXD_IN, rxd_autobaud_isr_handler, &g_hw);
+    }
 }
 
 /* --- Session HAL Callbacks --- */
@@ -178,10 +204,6 @@ static void hw_i2c_dip_init(esp32_modem_hw_t *hw)
         .flags.enable_internal_pullup = true,
     };
     if (i2c_new_master_bus(&bus_cfg, &hw->i2c_bus) != ESP_OK) {
-        return;
-    }
-    /* Under QEMU esp32s3, I2C0 peripheral TX FIFO state machine is unemulated */
-    if (is_running_in_qemu()) {
         return;
     }
     if (i2c_master_probe(hw->i2c_bus, MODEM_DIP_PCF8574_ADDR, 25) == ESP_OK) {
@@ -331,13 +353,17 @@ static void wifi_event_handler(void *arg,
         hw->session.wifi_connected = false;
         hw->session.wifi_ip_str[0] = '\0';
         if (hw->wifi_ready && hw->session.at.wifi_ssid[0] != '\0') {
-            (void)esp_wifi_connect();
+            uint32_t delay_s = (hw->wifi_backoff_sec == 0) ? 1u : hw->wifi_backoff_sec;
+            hw->wifi_retry_at_us = (uint64_t)esp_timer_get_time() + ((uint64_t)delay_s * 1000000ULL);
+            hw->wifi_backoff_sec = (delay_s < 16u) ? (delay_s * 2u) : 30u;
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
         snprintf(hw->session.wifi_ip_str, sizeof(hw->session.wifi_ip_str),
                  IPSTR, IP2STR(&ev->ip_info.ip));
         hw->session.wifi_connected = true;
+        hw->wifi_backoff_sec = 0;
+        hw->wifi_retry_at_us = 0;
     }
 }
 
@@ -393,6 +419,8 @@ static bool hal_wifi_connect(void *ctx, const char *ssid, const char *password)
     if (!hw || !hw->wifi_ready) {
         return true;
     }
+    hw->wifi_backoff_sec = 0;
+    hw->wifi_retry_at_us = 0;
     wifi_config_t wifi_cfg;
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
     strncpy((char *)wifi_cfg.sta.ssid, ssid, sizeof(wifi_cfg.sta.ssid) - 1);
@@ -489,6 +517,22 @@ static void protocol_io_task(void *arg)
         uint64_t now_us = (uint64_t)esp_timer_get_time();
         bool dtr_active = (gpio_get_level(MODEM_PIN_RS232_DTR_IN) == 0);
         bool rts_active = (gpio_get_level(MODEM_PIN_RS232_RTS_IN) == 0);
+
+        /* Check measured start-bit pulse width from GPIO18 ISR when AT$ABAUD=1 is active */
+        uint32_t pulse_us = hw->autobaud_pulse_us;
+        if (pulse_us != 0) {
+            hw->autobaud_pulse_us = 0;
+            (void)modem_session_apply_autobaud_pulse(&hw->session, pulse_us);
+        }
+
+        /* Check scheduled exponential backoff Wi-Fi STA auto-reconnect timer */
+        if (hw->wifi_retry_at_us != 0 && now_us >= hw->wifi_retry_at_us) {
+            hw->wifi_retry_at_us = 0;
+            if (hw->wifi_ready && !hw->session.wifi_connected &&
+                hw->session.at.wifi_ssid[0] != '\0') {
+                (void)esp_wifi_connect();
+            }
+        }
 
         int nread = uart_read_bytes(RS232_UART_NUM, rx_buf, sizeof(rx_buf), 0);
         if (nread > 0) {

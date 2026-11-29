@@ -399,6 +399,25 @@ static void refresh_hw_lines(modem_session_t *sess,
     sess->hw_lines.led_mask = leds;
 }
 
+bool modem_session_apply_autobaud_pulse(modem_session_t *sess, uint32_t low_pulse_us)
+{
+    if (!sess ||
+        !sess->at.active.auto_baud ||
+        sess->at.state != MODEM_STATE_COMMAND ||
+        sess->at.cmd_len != 0) {
+        return false;
+    }
+    uint32_t detected = modem_autobaud_detect_from_pulse_us(low_pulse_us);
+    if (detected == 0 || detected == sess->at.active.dte_baud) {
+        return false;
+    }
+    sess->at.active.dte_baud = detected;
+    if (sess->hal.set_dte_baud) {
+        sess->hal.set_dte_baud(sess->hal_ctx, detected);
+    }
+    return true;
+}
+
 void modem_session_receive_serial(modem_session_t *sess,
                                   const uint8_t *data,
                                   size_t len,

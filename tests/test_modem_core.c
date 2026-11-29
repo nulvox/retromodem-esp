@@ -1489,6 +1489,26 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     REQUIRE(modem_at_execute_line(&at, "AT$ABAUD?") == MODEM_RES_OK);
     REQUIRE(strstr(h.tx_log, "0") != NULL);
 
+    /* Verify start-bit pulse width -> DTE baud resolver across all 10 standard rates + out-of-range bounds */
+    static const struct { uint32_t pulse_us; uint32_t expected_baud; } pulse_cases[] = {
+        { 3333, 300 },
+        {  833, 1200 },
+        {  417, 2400 },
+        {  208, 4800 },
+        {  104, 9600 },
+        {   52, 19200 },
+        {   26, 38400 },
+        {   17, 57600 },
+        {    9, 115200 },
+        {    4, 230400 },
+        {    1, 0 },
+        {  600, 0 },
+        { 5000, 0 }
+    };
+    for (size_t i = 0; i < sizeof(pulse_cases) / sizeof(pulse_cases[0]); i++) {
+        REQUIRE(modem_autobaud_detect_from_pulse_us(pulse_cases[i].pulse_us) == pulse_cases[i].expected_baud);
+    }
+
     /* 11j. Issue #8: Windows 95/98 & OS/2 Warp Modem-Detection Compatibility (+FCLASS, #CLS, +GCI, $PNP) */
     harness_clear_tx(&h);
     REQUIRE(modem_at_execute_line(&at, "AT+FCLASS=?") == MODEM_RES_OK);
@@ -2008,6 +2028,7 @@ static void test_13_real_tcp_socket_end_to_end_session(void)
     REQUIRE(modem_session_bind_listener(NULL, 0, NULL) == -1);
     modem_session_receive_serial(NULL, (const uint8_t *)"AT", 2, 0);
     modem_session_step(NULL, 0, true, true, true);
+    REQUIRE(modem_session_apply_autobaud_pulse(NULL, 104) == false);
 
     e2e_modem_t m;
     memset(&m, 0, sizeof(m));
@@ -2045,6 +2066,14 @@ static void test_13_real_tcp_socket_end_to_end_session(void)
     REQUIRE(m.sess.at.active.sregs[SREG_AUTO_ANSWER_RINGS] == 1);
     m.dip_present = false;
     modem_session_receive_serial(&m.sess, (const uint8_t *)"AT&F\r", 5, now_us);
+
+    /* Verify AT$ABAUD=1 start-bit pulse measurement snaps DTE UART baud rate on the fly */
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == false); /* auto_baud disabled */
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT$ABAUD=1\r", 11, now_us);
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == true);  /* 104 us -> 9600 bps */
+    REQUIRE(m.sess.at.active.dte_baud == 9600 && m.dte_baud_hw == 9600);
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == false); /* already 9600 bps */
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 600) == false); /* invalid pulse width */
     e2e_clear_serial(&m);
 
     /* 13a. Configure profile, connect Wi-Fi, and verify idle DCE lines & LEDs */

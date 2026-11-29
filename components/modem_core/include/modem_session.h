@@ -95,6 +95,9 @@ void modem_session_receive_serial(modem_session_t *sess,
                                   size_t len,
                                   uint64_t now_us);
 
+/* Notify session of a measured RS-232 RXD start-bit pulse width in microseconds (for AT$ABAUD=1) */
+bool modem_session_apply_autobaud_pulse(modem_session_t *sess, uint32_t low_pulse_us);
+
 /* Step the call-progress, incoming ring, TIES escape timer, paced TCP RX, and DCE/LED lines */
 void modem_session_step(modem_session_t *sess,
                         uint64_t now_us,
