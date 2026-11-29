@@ -261,15 +261,6 @@ static void wifi_event_handler(void *arg,
 
 static void hw_wifi_init(esp32_modem_hw_t *hw)
 {
-    /*
-     * Under QEMU (`-machine esp32s3`), the 2.4 GHz RF/BB PHY (`esp_wifi_start()` -> `phy_init`)
-     * and I2S0 (`I2S0.date.date == 0`) are unimplemented in hardware emulation. Skip RF PHY
-     * calibration when running in QEMU so `app_main()` proceeds immediately to GPIO/UART/DSP.
-     */
-    if (I2S0.date.date == 0) {
-        ESP_LOGW(TAG, "Emulated ESP32-S3 detected (no RF PHY/I2S MMIO); skipping esp_wifi_start");
-        return;
-    }
     if (esp_netif_init() != ESP_OK) {
         return;
     }
@@ -280,7 +271,7 @@ static void hw_wifi_init(esp32_modem_hw_t *hw)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     if (esp_wifi_init(&cfg) != ESP_OK) {
-        ESP_LOGW(TAG, "Wi-Fi hardware unavailable (emulated environment); continuing offline");
+        ESP_LOGW(TAG, "Wi-Fi driver init failed; continuing offline");
         return;
     }
 
@@ -294,7 +285,21 @@ static void hw_wifi_init(esp32_modem_hw_t *hw)
                                               &wifi_event_handler,
                                               hw,
                                               NULL);
-    if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK) {
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) {
+        return;
+    }
+
+    /*
+     * Upstream Espressif QEMU (`-machine esp32s3`) does not emulate the 2.4 GHz RF/BB PHY
+     * or I2S0 (`I2S0.date.date == 0`), so `esp_wifi_start()` -> `phy_init` full RF calibration
+     * blocks forever waiting on unemulated analog calibration registers. All digital netif,
+     * event loop, and Wi-Fi driver allocations above still execute in QEMU.
+     */
+    if (I2S0.date.date == 0) {
+        ESP_LOGW(TAG, "QEMU detected (no RF PHY MMIO); skipping esp_wifi_start RF calibration");
+        return;
+    }
+    if (esp_wifi_start() == ESP_OK) {
         hw->wifi_ready = true;
     }
 }
@@ -327,34 +332,36 @@ static void dsp_audio_task(void *arg)
     modem_dsp_init(&dsp);
 
     /*
-     * Probe the ESP32-S3 I2S0 silicon version register (`I2S0.date.date`, default 0x2009070).
-     * Under QEMU (`-machine esp32s3`), the I2S0 MMIO block is unimplemented (reads 0) and
-     * `i2s_channel_enable()` would spin forever waiting for `I2S0.tx_conf.tx_update` to self-clear.
-     * Falling back to software tick pacing when `I2S0.date.date == 0` lets Core 1 run the real
-     * 24 kHz DSP synthesizer and complete call-progress / handshake sequences under QEMU.
+     * Probe the ESP32-S3 I2S0 silicon version register (`I2S0.date.date`, default 0x2009070)
+     * before `i2s_channel_init_std_mode()` resets the I2S0 peripheral clock.
+     * Both `i2s_new_channel()` (GDMA channel + DMA descriptor allocation + interrupt matrix)
+     * and `i2s_channel_init_std_mode()` (24 kHz clock divider + GPIO matrix routing) execute
+     * unconditionally on both real ESP32-S3 silicon and QEMU (`-machine esp32s3`).
+     * Only `i2s_channel_enable()` / `i2s_channel_write()` require an active I2S0 bit-clock engine
+     * to self-clear `I2S0.tx_conf.tx_update` and drain GDMA descriptors.
      */
     const bool i2s_hw_present = (I2S0.date.date != 0);
     i2s_chan_handle_t tx_chan = NULL;
 
-    if (i2s_hw_present) {
-        i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-        chan_cfg.dma_desc_num  = 6;
-        chan_cfg.dma_frame_num = I2S_DMA_BLOCK_SAMPLES;
-        ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, NULL));
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num  = 6;
+    chan_cfg.dma_frame_num = I2S_DMA_BLOCK_SAMPLES;
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, NULL));
 
-        i2s_std_config_t std_cfg = {
-            .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MODEM_DSP_SAMPLE_RATE),
-            .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
-            .gpio_cfg = {
-                .mclk = I2S_GPIO_UNUSED,
-                .bclk = MODEM_PIN_I2S_BCLK,
-                .ws   = MODEM_PIN_I2S_WS,
-                .dout = MODEM_PIN_I2S_DOUT,
-                .din  = I2S_GPIO_UNUSED,
-                .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
-            }
-        };
-        ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MODEM_DSP_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = MODEM_PIN_I2S_BCLK,
+            .ws   = MODEM_PIN_I2S_WS,
+            .dout = MODEM_PIN_I2S_DOUT,
+            .din  = I2S_GPIO_UNUSED,
+            .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
+        }
+    };
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+    if (i2s_hw_present) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
     }
 
@@ -380,7 +387,7 @@ static void dsp_audio_task(void *arg)
         modem_dsp_render(&dsp, pcm_buf, I2S_DMA_BLOCK_SAMPLES);
         hw->audio_seq_done = modem_dsp_is_sequence_done(&dsp);
 
-        if (tx_chan) {
+        if (i2s_hw_present) {
             size_t bytes_written = 0;
             i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf), &bytes_written, portMAX_DELAY);
         } else {

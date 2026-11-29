@@ -140,6 +140,7 @@ def check_console_log(boot_log, phase_name):
         "Partition Table:",
         "nvs",
         "Calling app_main()",
+        "wifi_init:",
         "Core 0: DCE Protocol & Serial Task started",
         "Core 1: 24 kHz ITU-T DSP Synthesizer started",
     ]
