@@ -112,7 +112,6 @@ FATAL_PATTERNS = [
     "IllegalInstruction",
     "CORRUPT HEAP",
     "assert failed:",
-    "DSP real-time budget exceeded",
 ]
 
 

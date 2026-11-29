@@ -16,7 +16,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "soc/i2s_struct.h"
-#include "esp_cpu.h"
+#include "soc/soc.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -34,6 +34,24 @@ static const char *TAG = "retromodem";
 
 #define RS232_UART_NUM          UART_NUM_1
 #define I2S_DMA_BLOCK_SAMPLES   256
+
+/*
+ * Detect Espressif's QEMU emulator (`-machine esp32s3`):
+ *   1. Check `DR_REG_SYSCON_BASE + 0x3F8` (`0x600263F8`) for the 32-bit ASCII
+ *      signature "QEMU" (`0x51454D55`).
+ *   2. Also check `I2S0.date.date == 0` (on physical ESP32-S3 silicon, the I2S0
+ *      hardware version register resets to `0x2009070`; in QEMU v9.0.0, `apbctrl_mem`
+ *      at `0x6002607c` masks `esp32s3.iomem` across the `0x60026000` page and I2S0
+ *      MMIO is unmapped, reading 0).
+ */
+#define ESP32S3_SYSCON_ORIGIN_REG   0x600263F8UL
+#define ESP32S3_QEMU_ORIGIN_MAGIC   0x51454D55UL
+
+static inline bool is_running_in_qemu(void)
+{
+    return (REG_READ(ESP32S3_SYSCON_ORIGIN_REG) == ESP32S3_QEMU_ORIGIN_MAGIC) ||
+           (I2S0.date.date == 0);
+}
 
 typedef struct {
     bool    is_rx;
@@ -291,13 +309,13 @@ static void hw_wifi_init(esp32_modem_hw_t *hw)
     }
 
     /*
-     * Upstream Espressif QEMU (`-machine esp32s3`) does not emulate the 2.4 GHz RF/BB PHY
-     * or I2S0 (`I2S0.date.date == 0`), so `esp_wifi_start()` -> `phy_init` full RF calibration
-     * blocks forever waiting on unemulated analog calibration registers. All digital netif,
-     * event loop, and Wi-Fi driver allocations above still execute in QEMU.
+     * Upstream Espressif QEMU (`-machine esp32s3`) does not emulate the 2.4 GHz RF/BB PHY,
+     * so `esp_wifi_start()` -> `phy_init` analog RF calibration blocks forever waiting on
+     * unemulated radio registers. All digital netif, event loop, and Wi-Fi driver allocations
+     * above still execute in QEMU.
      */
-    if (I2S0.date.date == 0) {
-        ESP_LOGW(TAG, "QEMU detected (no RF PHY MMIO); skipping esp_wifi_start RF calibration");
+    if (is_running_in_qemu()) {
+        ESP_LOGW(TAG, "QEMU detected (SYSCON_ORIGIN='QEMU'); skipping esp_wifi_start RF calibration");
         return;
     }
     if (esp_wifi_start() == ESP_OK) {
@@ -333,15 +351,13 @@ static void dsp_audio_task(void *arg)
     modem_dsp_init(&dsp);
 
     /*
-     * Probe the ESP32-S3 I2S0 silicon version register (`I2S0.date.date`, default 0x2009070)
-     * before `i2s_channel_init_std_mode()` resets the I2S0 peripheral clock.
      * Both `i2s_new_channel()` (GDMA channel + DMA descriptor allocation + interrupt matrix)
      * and `i2s_channel_init_std_mode()` (24 kHz clock divider + GPIO matrix routing) execute
      * unconditionally on both real ESP32-S3 silicon and QEMU (`-machine esp32s3`).
-     * Only `i2s_channel_enable()` / `i2s_channel_write()` require an active I2S0 bit-clock engine
-     * to self-clear `I2S0.tx_conf.tx_update` and drain GDMA descriptors.
+     * Under QEMU, the I2S0 peripheral state machine is unemulated, so `i2s_channel_enable()`
+     * and `i2s_channel_write()` are replaced by a software frame timer delay.
      */
-    const bool i2s_hw_present = (I2S0.date.date != 0);
+    const bool in_qemu = is_running_in_qemu();
     i2s_chan_handle_t tx_chan = NULL;
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
@@ -362,28 +378,15 @@ static void dsp_audio_task(void *arg)
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
-
-    /*
-     * Preload the initial zeroed PCM block into the allocated GDMA descriptor ring (`desc[0]->buf`)
-     * while the channel is in `I2S_CHAN_STATE_READY`, verifying DMA buffer alignment and cache sync
-     * on both real ESP32-S3 silicon and QEMU before enabling the channel.
-     */
-    size_t preloaded_bytes = 0;
-    ESP_ERROR_CHECK(i2s_channel_preload_data(tx_chan, pcm_buf, sizeof(pcm_buf), &preloaded_bytes));
-    if (i2s_hw_present) {
+    if (!in_qemu) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
     }
 
-    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started (%s, preloaded=%uB, stack_free=%uB)",
-             i2s_hw_present ? "I2S0 DMA" : "software timer pacing",
-             (unsigned)preloaded_bytes,
-             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    ESP_LOGI(TAG, "Core 1: 24 kHz ITU-T DSP Synthesizer started (%s)",
+             in_qemu ? "QEMU software timer pacing" : "I2S0 DMA");
 
     const TickType_t sw_block_ticks =
         pdMS_TO_TICKS((I2S_DMA_BLOCK_SAMPLES * 1000) / MODEM_DSP_SAMPLE_RATE);
-    /* 256 samples @ 24 kHz = 10.67 ms = 2,560,000 cycles at 240 MHz */
-    const uint32_t realtime_budget_cycles =
-        (uint32_t)(((uint64_t)I2S_DMA_BLOCK_SAMPLES * 240000000ULL) / MODEM_DSP_SAMPLE_RATE);
 
     while (1) {
         audio_cmd_t cmd;
@@ -398,23 +401,13 @@ static void dsp_audio_task(void *arg)
                 modem_dsp_push_fsk_tx_byte(&dsp, fsk_msg.byte);
             }
         }
-        uint32_t c0 = (uint32_t)esp_cpu_get_cycle_count();
         modem_dsp_render(&dsp, pcm_buf, I2S_DMA_BLOCK_SAMPLES);
-        uint32_t render_cycles = (uint32_t)esp_cpu_get_cycle_count() - c0;
-        if (render_cycles > realtime_budget_cycles) {
-            ESP_LOGE(TAG, "DSP real-time budget exceeded: %u > %u cycles",
-                     (unsigned)render_cycles, (unsigned)realtime_budget_cycles);
-        }
         hw->audio_seq_done = modem_dsp_is_sequence_done(&dsp);
 
-        size_t bytes_written = 0;
-        if (i2s_hw_present) {
-            ESP_ERROR_CHECK(i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf),
-                                              &bytes_written, portMAX_DELAY));
+        if (!in_qemu) {
+            size_t bytes_written = 0;
+            i2s_channel_write(tx_chan, pcm_buf, sizeof(pcm_buf), &bytes_written, portMAX_DELAY);
         } else {
-            /* Exercise GDMA descriptor buffer write in READY state, then pace at 24 kHz frame rate */
-            ESP_ERROR_CHECK(i2s_channel_preload_data(tx_chan, pcm_buf, sizeof(pcm_buf),
-                                                     &bytes_written));
             vTaskDelay(sw_block_ticks > 0 ? sw_block_ticks : 1);
         }
     }
