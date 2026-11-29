@@ -35,13 +35,15 @@ All pin assignments below are compatible with both **N8R2** and **N8R8** ESP32-S
 
 ---
 
-### OLED Status Display (`I2C`)
-| OLED Pin | ESP32-S3 Pin | Notes |
+### OLED Status Display & Optional USRobotics-Style DIP Switch Bank (`I2C`)
+| Device / Pin | ESP32-S3 Pin | Notes |
 | :--- | :---: | :--- |
-| **`SDA`** | `GPIO8` | I2C Data (`0x3C` address) |
-| **`SCL`** | `GPIO9` | I2C Clock |
-| **`VCC`** | `3.3V` | Display power |
+| **`SDA`** | `GPIO8` | Shared I2C Data (`0x3C` OLED, `0x20` `PCF8574` 8-switch DIP expander) |
+| **`SCL`** | `GPIO9` | Shared I2C Clock |
+| **`VCC`** | `3.3V` | Power |
 | **`GND`** | `GND` | Common ground |
+
+If an optional **`PCF8574` I2C 8-bit expander** (`0x20`) is wired to an 8-position physical DIP switch bank, the firmware automatically detects it on power-up, `ATZ`, and `AT&F` and applies classic USRobotics Courier switch overrides (`SW1`: `&D2`/`&D0`, `SW2`: `V1`/`V0`, `SW3`: `Q0`/`Q1`, `SW4`: `E1`/`E0`, `SW5`: `S0=1`/`S0=0`, `SW6`: `&C1`/`&C0`, `SW7`: `$NET=1`/`$NET=0`, `SW8`: Profile speed vs forced 2400 bps `V.22bis`).
 
 ---
 

@@ -42,6 +42,8 @@ typedef struct {
     bool (*save_phonebook)(void *hal_ctx, uint8_t slot, const char *entry);
     bool (*wifi_connect)(void *hal_ctx, const char *ssid, const char *password);
     void (*wifi_status)(void *hal_ctx, char *status_buf, size_t buf_max);
+    void (*set_dte_baud)(void *hal_ctx, uint32_t new_baud);
+    bool (*read_dip_switches)(void *hal_ctx, uint8_t *sw_mask_out);
 } modem_session_hal_t;
 
 typedef struct {
@@ -77,6 +79,7 @@ typedef struct {
     uint64_t            sd_led_off_us;
     uint64_t            rd_led_off_us;
     bool                prev_dtr_active;
+    bool                prev_rts_active;
     modem_hw_lines_t    hw_lines;
 } modem_session_t;
 
@@ -91,6 +94,9 @@ void modem_session_receive_serial(modem_session_t *sess,
                                   const uint8_t *data,
                                   size_t len,
                                   uint64_t now_us);
+
+/* Notify session of a measured RS-232 RXD start-bit pulse width in microseconds (for AT$ABAUD=1) */
+bool modem_session_apply_autobaud_pulse(modem_session_t *sess, uint32_t low_pulse_us);
 
 /* Step the call-progress, incoming ring, TIES escape timer, paced TCP RX, and DCE/LED lines */
 void modem_session_step(modem_session_t *sess,

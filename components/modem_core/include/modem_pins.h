@@ -40,10 +40,21 @@
 #define MODEM_PIN_I2S_WS            11
 #define MODEM_PIN_I2S_DOUT          12
 
-/* --- I2C Status Display (128x64 SSD1306 / SH1106 Monochrome OLED) --- */
+/* --- I2C Status Display (128x64 SSD1306 / SH1106 Monochrome OLED) & DIP Expander --- */
 #define MODEM_PIN_I2C_SDA            8
 #define MODEM_PIN_I2C_SCL            9
 #define MODEM_OLED_I2C_ADDR       0x3C
+#define MODEM_DIP_PCF8574_ADDR    0x20
+
+/* USRobotics Courier 8-Switch DIP Switch Bitmask Definitions (bit=1: ON, bit=0: OFF) */
+#define MODEM_DIP_SW1_DTR_NORMAL    (1u << 0) /* ON: AT&D2, OFF: AT&D0 */
+#define MODEM_DIP_SW2_VERBOSE       (1u << 1) /* ON: ATV1,  OFF: ATV0  */
+#define MODEM_DIP_SW3_ENABLE_RES    (1u << 2) /* ON: ATQ0,  OFF: ATQ1  */
+#define MODEM_DIP_SW4_ECHO          (1u << 3) /* ON: ATE1,  OFF: ATE0  */
+#define MODEM_DIP_SW5_AUTO_ANSWER   (1u << 4) /* ON: ATS0=1,OFF: ATS0=0*/
+#define MODEM_DIP_SW6_DCD_NORMAL    (1u << 5) /* ON: AT&C1, OFF: AT&C0 */
+#define MODEM_DIP_SW7_TELNET_MODE   (1u << 6) /* ON: $NET=1,OFF: $NET=0*/
+#define MODEM_DIP_SW8_PROFILE_SPEED (1u << 7) /* ON: Profile speed, OFF: Force 2400 V.22bis */
 
 /* --- Front-Panel LEDs (8 software-driven + 1 hardwired 3.3V PWR LED) ---
  * Supports either direct GPIO driving or a 74HC595 shift register.

@@ -1124,6 +1124,10 @@ typedef struct {
     bool     returned_online;
     bool     saved_pb;
     bool     wifi_connected_cb;
+    uint32_t last_dte_baud_set;
+    unsigned dte_baud_set_calls;
+    bool     dip_present;
+    uint8_t  dip_mask;
     modem_profile_t nvram[2];
     bool     nvram_valid[2];
 } at_harness_t;
@@ -1201,6 +1205,23 @@ static void harness_wifi_status(void *ctx, char *buf, size_t max_len)
     snprintf(buf, max_len, "WIFI: MOCK_CONNECTED");
 }
 
+static void harness_set_dte_baud(void *ctx, uint32_t new_baud)
+{
+    at_harness_t *h = (at_harness_t *)ctx;
+    h->last_dte_baud_set = new_baud;
+    h->dte_baud_set_calls++;
+}
+
+static bool harness_read_dip_switches(void *ctx, uint8_t *sw_mask_out)
+{
+    at_harness_t *h = (at_harness_t *)ctx;
+    if (!h->dip_present || !sw_mask_out) {
+        return false;
+    }
+    *sw_mask_out = h->dip_mask;
+    return true;
+}
+
 static bool harness_save_profile(void *ctx, uint8_t idx, const modem_profile_t *prof)
 {
     at_harness_t *h = (at_harness_t *)ctx;
@@ -1224,20 +1245,26 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     memset(&h, 0, sizeof(h));
 
     modem_at_callbacks_t cbs = {
-        .emit_tx           = harness_emit_tx,
-        .on_dial           = harness_on_dial,
-        .on_answer         = harness_on_answer,
-        .on_hangup         = harness_on_hangup,
-        .on_return_online  = harness_on_return_online,
-        .on_save_profile   = harness_save_profile,
-        .on_load_profile   = harness_load_profile,
-        .on_save_phonebook = harness_save_phonebook,
-        .on_wifi_connect   = harness_wifi_connect,
-        .on_wifi_status    = harness_wifi_status
+        .emit_tx              = harness_emit_tx,
+        .on_dial              = harness_on_dial,
+        .on_answer            = harness_on_answer,
+        .on_hangup            = harness_on_hangup,
+        .on_return_online     = harness_on_return_online,
+        .on_save_profile      = harness_save_profile,
+        .on_load_profile      = harness_load_profile,
+        .on_save_phonebook    = harness_save_phonebook,
+        .on_wifi_connect      = harness_wifi_connect,
+        .on_wifi_status       = harness_wifi_status,
+        .on_set_dte_baud      = harness_set_dte_baud,
+        .on_read_dip_switches = harness_read_dip_switches
     };
 
     /* Null pointer guards */
     modem_profile_load_factory(NULL);
+    modem_apply_dip_switches(NULL, 0xFF);
+    REQUIRE(modem_format_legacy_pnp_id(NULL, 100) == 0);
+    char tiny_pnp[8];
+    REQUIRE(modem_format_legacy_pnp_id(tiny_pnp, sizeof(tiny_pnp)) == 0);
     modem_at_init(NULL, &cbs, &h);
     REQUIRE(modem_at_get_modulation(NULL) == MODEM_MOD_V34_33600);
     REQUIRE(modem_at_execute_line(NULL, "AT") == MODEM_RES_ERROR);
@@ -1425,12 +1452,142 @@ static void test_11_hayes_at_engine_and_boundary_conditions(void)
     h.nvram_valid[0] = false;
     REQUIRE(modem_at_execute_line(&at, "ATZ0") == MODEM_RES_OK);
 
+    /* 11i. Issue #4: DTE Serial Baud Rate Selection (AT$BAUD=, AT$BAUD?, AT$ABAUD=0|1) */
+    static const uint32_t valid_bauds[] = {
+        300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400
+    };
+    for (size_t i = 0; i < sizeof(valid_bauds) / sizeof(valid_bauds[0]); i++) {
+        REQUIRE(modem_is_valid_dte_baud(valid_bauds[i]) == true);
+        char bcmd[32];
+        snprintf(bcmd, sizeof(bcmd), "AT$BAUD=%u", (unsigned)valid_bauds[i]);
+        unsigned prev_calls = h.dte_baud_set_calls;
+        REQUIRE(modem_at_execute_line(&at, bcmd) == MODEM_RES_OK);
+        REQUIRE(at.active.dte_baud == valid_bauds[i]);
+        REQUIRE(h.last_dte_baud_set == valid_bauds[i]);
+        REQUIRE(h.dte_baud_set_calls == prev_calls + 1);
+    }
+    REQUIRE(modem_is_valid_dte_baud(0) == false);
+    REQUIRE(modem_is_valid_dte_baud(14400) == false);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$BAUD=9600&W0") == MODEM_RES_OK);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$BAUD?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "9600") != NULL);
+    REQUIRE(modem_at_execute_line(&at, "AT&F") == MODEM_RES_OK);
+    REQUIRE(at.active.dte_baud == 115200 && h.last_dte_baud_set == 115200);
+    REQUIRE(modem_at_execute_line(&at, "ATZ0") == MODEM_RES_OK);
+    REQUIRE(at.active.dte_baud == 9600 && h.last_dte_baud_set == 9600);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$ABAUD=1") == MODEM_RES_OK);
+    REQUIRE(at.active.auto_baud == true);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$ABAUD?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "1") != NULL);
+    REQUIRE(modem_at_execute_line(&at, "AT$ABAUD=0") == MODEM_RES_OK);
+    REQUIRE(at.active.auto_baud == false);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$ABAUD?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "0") != NULL);
+
+    /* Verify start-bit pulse width -> DTE baud resolver across all 10 standard rates + out-of-range bounds */
+    static const struct { uint32_t pulse_us; uint32_t expected_baud; } pulse_cases[] = {
+        { 3333, 300 },
+        {  833, 1200 },
+        {  417, 2400 },
+        {  208, 4800 },
+        {  104, 9600 },
+        {   52, 19200 },
+        {   26, 38400 },
+        {   17, 57600 },
+        {    9, 115200 },
+        {    4, 230400 },
+        {    1, 0 },
+        {  600, 0 },
+        { 5000, 0 }
+    };
+    for (size_t i = 0; i < sizeof(pulse_cases) / sizeof(pulse_cases[0]); i++) {
+        REQUIRE(modem_autobaud_detect_from_pulse_us(pulse_cases[i].pulse_us) == pulse_cases[i].expected_baud);
+    }
+
+    /* 11j. Issue #8: Windows 95/98 & OS/2 Warp Modem-Detection Compatibility (+FCLASS, #CLS, +GCI, $PNP) */
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT+FCLASS=?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "\r\n0\r\n") != NULL);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT+FCLASS?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "\r\n0\r\n") != NULL);
+    REQUIRE(modem_at_execute_line(&at, "AT+FCLASS=0") == MODEM_RES_OK);
+
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT#CLS=?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "\r\n0\r\n") != NULL);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT#CLS?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "\r\n0\r\n") != NULL);
+    REQUIRE(modem_at_execute_line(&at, "AT#CLS=0") == MODEM_RES_OK);
+
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT+GCI?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "+GCI: B5") != NULL);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT+GCI=?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "+GCI: (B5)") != NULL);
+
+    REQUIRE(modem_at_execute_line(&at, "AT$PNP=0") == MODEM_RES_OK);
+    REQUIRE(at.active.pnp_enabled == false);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$PNP?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "0") != NULL);
+    REQUIRE(modem_at_execute_line(&at, "AT$PNP=1") == MODEM_RES_OK);
+    REQUIRE(at.active.pnp_enabled == true);
+    harness_clear_tx(&h);
+    REQUIRE(modem_at_execute_line(&at, "AT$PNP?") == MODEM_RES_OK);
+    REQUIRE(strstr(h.tx_log, "1") != NULL);
+
+    /* 11k. Issue #10: USRobotics Courier 8-Switch DIP Switch Bank Overrides */
+    h.dip_present = true;
+    /* All switches OFF (0x00): &D0, V0, Q1, E0, S0=0, &C0, $NET=0, Force 2400 V.22bis (S37=5) */
+    h.dip_mask = 0x00;
+    REQUIRE(modem_at_execute_line(&at, "AT&F") == MODEM_RES_OK);
+    REQUIRE(at.active.dtr_mode == 0);
+    REQUIRE(at.active.verbose_mode == false);
+    REQUIRE(at.active.quiet_mode == true);
+    REQUIRE(at.active.echo_enabled == false);
+    REQUIRE(at.active.sregs[SREG_AUTO_ANSWER_RINGS] == 0);
+    REQUIRE(at.active.dcd_mode == 0);
+    REQUIRE(at.active.telnet_mode == false);
+    REQUIRE(at.active.sregs[SREG_LINE_SPEED_CODE] == 5);
+    REQUIRE(modem_at_get_target_bps(&at) == 2400);
+
+    /* All switches ON (0xFF): &D2, V1, Q0, E1, S0=1, &C1, $NET=1, Keep profile speed (33600 V.34) */
+    h.dip_mask = 0xFF;
+    REQUIRE(modem_at_execute_line(&at, "AT&F") == MODEM_RES_OK);
+    REQUIRE(at.active.dtr_mode == 2);
+    REQUIRE(at.active.verbose_mode == true);
+    REQUIRE(at.active.quiet_mode == false);
+    REQUIRE(at.active.echo_enabled == true);
+    REQUIRE(at.active.sregs[SREG_AUTO_ANSWER_RINGS] == 1);
+    REQUIRE(at.active.dcd_mode == 1);
+    REQUIRE(at.active.telnet_mode == true);
+    REQUIRE(at.active.sregs[SREG_LINE_SPEED_CODE] == 13);
+    REQUIRE(modem_at_get_target_bps(&at) == 33600);
+
+    /* Also verify ATZ0 applies DIP switch overrides when DIP hardware is present */
+    h.dip_mask = MODEM_DIP_SW2_VERBOSE | MODEM_DIP_SW3_ENABLE_RES;
+    REQUIRE(modem_at_execute_line(&at, "ATZ0") == MODEM_RES_OK);
+    REQUIRE(at.active.dtr_mode == 0);
+    REQUIRE(at.active.sregs[SREG_LINE_SPEED_CODE] == 5);
+    h.dip_present = false;
+    REQUIRE(modem_at_execute_line(&at, "AT&F") == MODEM_RES_OK);
+
     /* Exhaustive invalid parameter / syntax error checks */
     static const char *err_cmds[] = {
         "ATE2", "ATI9", "ATL9", "ATM9", "ATQ9", "ATS0", "ATS0=999",
         "ATV9", "ATX9", "ATZ9", "AT&C9", "AT&D9", "AT&K2", "AT&S9",
         "AT&W9", "AT&Z99=foo", "AT&Z0", "AT&Q", "AT+MS=INVALID",
-        "AT+UNKNOWN", "AT$NET=9", "AT$LISTEN=0", "AT$UNKNOWN", "AT%"
+        "AT+FCLASS=1", "AT+FCLASS=2", "AT+FCLASS=", "AT#CLS=8", "AT#CLS=", "AT#UNKNOWN",
+        "AT+UNKNOWN", "AT$NET=9", "AT$LISTEN=0", "AT$BAUD=12345", "AT$BAUD=",
+        "AT$ABAUD=2", "AT$PNP=2", "AT$UNKNOWN", "AT%"
     };
     for (size_t i = 0; i < sizeof(err_cmds) / sizeof(err_cmds[0]); i++) {
         REQUIRE(modem_at_execute_line(&at, err_cmds[i]) == MODEM_RES_ERROR);
@@ -1737,6 +1894,9 @@ typedef struct {
     size_t          serial_tx_len;
     unsigned        fsk_tx_pushed;
     unsigned        fsk_rx_pushed;
+    uint32_t        dte_baud_hw;
+    bool            dip_present;
+    uint8_t         dip_mask;
     modem_profile_t stored_prof[2];
     bool            stored_valid[2];
 } e2e_modem_t;
@@ -1810,6 +1970,22 @@ static bool e2e_hal_wifi_conn(void *ctx, const char *ssid, const char *pass)
     return true;
 }
 
+static void e2e_hal_set_dte_baud(void *ctx, uint32_t new_baud)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    m->dte_baud_hw = new_baud;
+}
+
+static bool e2e_hal_read_dip(void *ctx, uint8_t *sw_mask_out)
+{
+    e2e_modem_t *m = (e2e_modem_t *)ctx;
+    if (!m->dip_present || !sw_mask_out) {
+        return false;
+    }
+    *sw_mask_out = m->dip_mask;
+    return true;
+}
+
 /* Advance simulated time + DSP rendering until current DSP sequence finishes */
 static void e2e_advance_until_audio_done(e2e_modem_t *m, uint64_t *now_us, bool dtr, bool rts)
 {
@@ -1852,24 +2028,53 @@ static void test_13_real_tcp_socket_end_to_end_session(void)
     REQUIRE(modem_session_bind_listener(NULL, 0, NULL) == -1);
     modem_session_receive_serial(NULL, (const uint8_t *)"AT", 2, 0);
     modem_session_step(NULL, 0, true, true, true);
+    REQUIRE(modem_session_apply_autobaud_pulse(NULL, 104) == false);
 
     e2e_modem_t m;
     memset(&m, 0, sizeof(m));
     modem_dsp_init(&m.dsp);
 
     modem_session_hal_t hal = {
-        .serial_tx      = e2e_hal_serial_tx,
-        .audio_cmd      = e2e_hal_audio_cmd,
-        .fsk_push_byte  = e2e_hal_fsk_push,
-        .save_profile   = e2e_hal_save_prof,
-        .load_profile   = e2e_hal_load_prof,
-        .save_phonebook = e2e_hal_save_pb,
-        .wifi_connect   = e2e_hal_wifi_conn,
-        .wifi_status    = NULL
+        .serial_tx         = e2e_hal_serial_tx,
+        .audio_cmd         = e2e_hal_audio_cmd,
+        .fsk_push_byte     = e2e_hal_fsk_push,
+        .save_profile      = e2e_hal_save_prof,
+        .load_profile      = e2e_hal_load_prof,
+        .save_phonebook    = e2e_hal_save_pb,
+        .wifi_connect      = e2e_hal_wifi_conn,
+        .wifi_status       = NULL,
+        .set_dte_baud      = e2e_hal_set_dte_baud,
+        .read_dip_switches = e2e_hal_read_dip
     };
     modem_session_init(&m.sess, &hal, &m);
 
     uint64_t now_us = 1000000ULL;
+
+    /* 13a.0. Verify Microsoft / Hayes Legacy Serial PnP ID emission on DTR+RTS rise at 1200 baud */
+    const char *pnp_prep = "AT$BAUD=1200$PNP=1\r";
+    modem_session_receive_serial(&m.sess, (const uint8_t *)pnp_prep, strlen(pnp_prep), now_us);
+    REQUIRE(m.dte_baud_hw == 1200);
+    modem_session_step(&m.sess, now_us, false, false, true);
+    e2e_clear_serial(&m);
+    modem_session_step(&m.sess, now_us, true, true, true);
+    REQUIRE(strstr(m.serial_tx_buf, "(1USR0034\\MODEM\\PNP0501\\USRobotics Courier V.Everything") != NULL);
+    /* Verify DIP switch callback wiring through modem_session on AT&F */
+    m.dip_present = true;
+    m.dip_mask = 0xFF;
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT&F\r", 5, now_us);
+    REQUIRE(m.dte_baud_hw == 115200);
+    REQUIRE(m.sess.at.active.sregs[SREG_AUTO_ANSWER_RINGS] == 1);
+    m.dip_present = false;
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT&F\r", 5, now_us);
+
+    /* Verify AT$ABAUD=1 start-bit pulse measurement snaps DTE UART baud rate on the fly */
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == false); /* auto_baud disabled */
+    modem_session_receive_serial(&m.sess, (const uint8_t *)"AT$ABAUD=1\r", 11, now_us);
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == true);  /* 104 us -> 9600 bps */
+    REQUIRE(m.sess.at.active.dte_baud == 9600 && m.dte_baud_hw == 9600);
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 104) == false); /* already 9600 bps */
+    REQUIRE(modem_session_apply_autobaud_pulse(&m.sess, 600) == false); /* invalid pulse width */
+    e2e_clear_serial(&m);
 
     /* 13a. Configure profile, connect Wi-Fi, and verify idle DCE lines & LEDs */
     const char *init_cmd = "ATS37=5&C1&D2&S1&K3&W0+WIFI=\"LocalBBS\",\"pass\"+WIFI?&Z0=127.0.0.1\r";

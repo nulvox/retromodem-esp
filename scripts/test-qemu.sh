@@ -261,11 +261,17 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
             "AT&V",
             [
                 "ACTIVE PROFILE:",
-                "E1 Q0 V1 X4 L2 M1 &C1 &D2 &K3 &S0 $NET=1 $LISTEN=23",
+                "E1 Q0 V1 X4 L2 M1 &C1 &D2 &K3 &S0 $NET=1 $LISTEN=23 $BAUD=115200",
                 "S37:013 (ITU-T V.34 (33.6k) @ 33600 bps)",
                 "OK",
             ],
         )
+
+        # 3b. Verify Win95/OS2 Data Class & DTE Baud rate commands (Issues #4 & #8)
+        send_at_expect(sock, "AT+FCLASS=?", ["0", "OK"])
+        send_at_expect(sock, "AT#CLS=?", ["0", "OK"])
+        send_at_expect(sock, "AT$BAUD=38400$BAUD?", ["38400", "OK"])
+        send_at_expect(sock, "AT$BAUD=115200", ["OK"])
 
         # 4. Exercise Core 0 -> Core 1 audio_cmd_q + 24 kHz DSP rendering + GDMA buffer preloading:
         #    (a) ATH1 off-hook relay click + continuous dial tone -> ATH0 on-hook
@@ -277,8 +283,9 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
         time.sleep(0.15)
         send_at_expect(sock, " ", ["NO CARRIER"])
 
-        # 5. Persist phonebook slot 0, Wi-Fi credentials, Profile 0 (V.22bis 2400), and Profile 1 (V.32bis 14400) to NVS
+        # 5. Persist phonebook slots 0..9, Wi-Fi credentials, Profile 0 (V.22bis 2400), and Profile 1 (V.32bis 14400) to NVS
         send_at_expect(sock, "AT&Z0=bbs.fozztexx.com:23", ["OK"])
+        send_at_expect(sock, "AT&Z9=particlesbbs.dyndns.org:6400", ["OK"])
         send_at_expect(sock, 'AT+WIFI="RetroNet","Hunter2"', ["OK"])
         send_at_expect(sock, "ATS37=5&W0", ["OK"])
         send_at_expect(sock, "ATS37=10&W1", ["OK"])
@@ -288,6 +295,7 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
             [
                 "S37:010 (ITU-T V.32bis @ 14400 bps)",
                 "TELEPHONE 0: bbs.fozztexx.com:23",
+                "TELEPHONE 9: particlesbbs.dyndns.org:6400",
                 "OK",
             ],
         )
@@ -297,13 +305,14 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
     print(" [2/2] Cold Boot #2: Verifying NVS flash persistence across emulated ESP32-S3 power cycle...")
 
     def phase2_checks(sock):
-        # 1. Verify Profile 0 (S37=5 / V.22bis 2400 bps) and Phonebook Slot 0 auto-loaded from NVS on boot
+        # 1. Verify Profile 0 (S37=5 / V.22bis 2400 bps) and Phonebook Slots 0 & 9 auto-loaded from NVS on boot
         send_at_expect(
             sock,
             "AT&V",
             [
                 "S37:005 (ITU-T V.22bis @ 2400 bps)",
                 "TELEPHONE 0: bbs.fozztexx.com:23",
+                "TELEPHONE 9: particlesbbs.dyndns.org:6400",
                 "OK",
             ],
         )
