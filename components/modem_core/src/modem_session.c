@@ -243,6 +243,23 @@ static void sess_cb_wifi_status(void *ctx, char *buf, size_t buf_max)
     }
 }
 
+static void sess_cb_set_dte_baud(void *ctx, uint32_t new_baud)
+{
+    modem_session_t *sess = (modem_session_t *)ctx;
+    if (sess->hal.set_dte_baud) {
+        sess->hal.set_dte_baud(sess->hal_ctx, new_baud);
+    }
+}
+
+static bool sess_cb_read_dip_switches(void *ctx, uint8_t *sw_mask_out)
+{
+    modem_session_t *sess = (modem_session_t *)ctx;
+    if (sess->hal.read_dip_switches) {
+        return sess->hal.read_dip_switches(sess->hal_ctx, sw_mask_out);
+    }
+    return false;
+}
+
 /* --- Public Session API --- */
 
 void modem_session_init(modem_session_t *sess, const modem_session_hal_t *hal, void *hal_ctx)
@@ -261,16 +278,18 @@ void modem_session_init(modem_session_t *sess, const modem_session_hal_t *hal, v
     sess->hal_ctx = hal_ctx;
 
     modem_at_callbacks_t cbs = {
-        .emit_tx           = sess_cb_emit_tx,
-        .on_dial           = sess_cb_on_dial,
-        .on_answer         = sess_cb_on_answer,
-        .on_hangup         = sess_cb_on_hangup,
-        .on_return_online  = sess_cb_on_return_online,
-        .on_save_profile   = sess_cb_save_profile,
-        .on_load_profile   = sess_cb_load_profile,
-        .on_save_phonebook = sess_cb_save_phonebook,
-        .on_wifi_connect   = sess_cb_wifi_connect,
-        .on_wifi_status    = sess_cb_wifi_status
+        .emit_tx              = sess_cb_emit_tx,
+        .on_dial              = sess_cb_on_dial,
+        .on_answer            = sess_cb_on_answer,
+        .on_hangup            = sess_cb_on_hangup,
+        .on_return_online     = sess_cb_on_return_online,
+        .on_save_profile      = sess_cb_save_profile,
+        .on_load_profile      = sess_cb_load_profile,
+        .on_save_phonebook    = sess_cb_save_phonebook,
+        .on_wifi_connect      = sess_cb_wifi_connect,
+        .on_wifi_status       = sess_cb_wifi_status,
+        .on_set_dte_baud      = sess_cb_set_dte_baud,
+        .on_read_dip_switches = sess_cb_read_dip_switches
     };
     modem_at_init(&sess->at, &cbs, sess);
 }
@@ -459,7 +478,20 @@ void modem_session_step(modem_session_t *sess,
             }
         }
     }
+
+    /* 1b. Microsoft / Hayes Legacy Serial PnP COM Handshake (DTR+RTS rise at 1200 baud) */
+    if (sess->at.state == MODEM_STATE_COMMAND &&
+        sess->at.active.pnp_enabled &&
+        sess->at.active.dte_baud == 1200 &&
+        dtr_active && rts_active &&
+        (!sess->prev_dtr_active || !sess->prev_rts_active)) {
+        char pnp_pkt[96];
+        size_t pnp_len = modem_format_legacy_pnp_id(pnp_pkt, sizeof(pnp_pkt));
+        serial_tx_bytes(sess, (const uint8_t *)pnp_pkt, pnp_len, now_us);
+    }
+
     sess->prev_dtr_active = dtr_active;
+    sess->prev_rts_active = rts_active;
 
     /* 2. Check incoming TCP listener socket when idle in COMMAND or RINGING state */
     if (sess->listen_sock >= 0 &&

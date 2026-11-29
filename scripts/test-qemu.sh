@@ -261,11 +261,17 @@ with tempfile.TemporaryDirectory(prefix="retromodem-qemu-") as tmpdir:
             "AT&V",
             [
                 "ACTIVE PROFILE:",
-                "E1 Q0 V1 X4 L2 M1 &C1 &D2 &K3 &S0 $NET=1 $LISTEN=23",
+                "E1 Q0 V1 X4 L2 M1 &C1 &D2 &K3 &S0 $NET=1 $LISTEN=23 $BAUD=115200",
                 "S37:013 (ITU-T V.34 (33.6k) @ 33600 bps)",
                 "OK",
             ],
         )
+
+        # 3b. Verify Win95/OS2 Data Class & DTE Baud rate commands (Issues #4 & #8)
+        send_at_expect(sock, "AT+FCLASS=?", ["0", "OK"])
+        send_at_expect(sock, "AT#CLS=?", ["0", "OK"])
+        send_at_expect(sock, "AT$BAUD=38400$BAUD?", ["38400", "OK"])
+        send_at_expect(sock, "AT$BAUD=115200", ["OK"])
 
         # 4. Exercise Core 0 -> Core 1 audio_cmd_q + 24 kHz DSP rendering + GDMA buffer preloading:
         #    (a) ATH1 off-hook relay click + continuous dial tone -> ATH0 on-hook

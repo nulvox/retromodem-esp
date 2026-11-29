@@ -21,6 +21,8 @@ typedef struct {
     bool (*on_save_phonebook)(void *user_ctx, uint8_t slot, const char *entry);
     bool (*on_wifi_connect)(void *user_ctx, const char *ssid, const char *password);
     void (*on_wifi_status)(void *user_ctx, char *status_buf, size_t buf_max);
+    void (*on_set_dte_baud)(void *user_ctx, uint32_t new_baud);
+    bool (*on_read_dip_switches)(void *user_ctx, uint8_t *sw_mask_out);
 } modem_at_callbacks_t;
 
 struct modem_at_s {
@@ -42,6 +44,9 @@ struct modem_at_s {
 };
 
 void modem_profile_load_factory(modem_profile_t *prof);
+void modem_apply_dip_switches(modem_profile_t *prof, uint8_t sw_mask);
+bool modem_is_valid_dte_baud(uint32_t baud);
+size_t modem_format_legacy_pnp_id(char *out_buf, size_t buf_max);
 void modem_at_init(modem_at_t *at, const modem_at_callbacks_t *cb, void *user_ctx);
 
 /* Feed raw characters typed by the DTE while in COMMAND or ONLINE_COMMAND state */

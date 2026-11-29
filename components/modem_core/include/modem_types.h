@@ -103,6 +103,8 @@ typedef struct {
     modem_flow_t    flow_control;       /* AT&K0/3/4   (default: RTS/CTS) */
     bool            telnet_mode;        /* AT$NET=0|1  (default: true) */
     bool            eu_call_progress;   /* false=North America (350+440Hz), true=EU (425Hz) */
+    bool            auto_baud;          /* AT$ABAUD=0|1 (default: false) */
+    bool            pnp_enabled;        /* AT$PNP=0|1  (default: true) */
     uint16_t        listen_port;        /* AT$LISTEN   (default: 23) */
     uint32_t        dte_baud;           /* RS-232 UART baud rate (default: 115200) */
     uint8_t         sregs[MODEM_SREG_COUNT];

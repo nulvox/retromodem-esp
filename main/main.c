@@ -14,6 +14,7 @@
 #include "freertos/queue.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "soc/i2s_struct.h"
 #include "soc/soc.h"
@@ -59,11 +60,14 @@ typedef struct {
 } fsk_byte_msg_t;
 
 typedef struct {
-    modem_session_t     session;
-    QueueHandle_t       audio_cmd_q;
-    QueueHandle_t       fsk_byte_q;
-    volatile bool       audio_seq_done;
-    bool                wifi_ready;
+    modem_session_t         session;
+    QueueHandle_t           audio_cmd_q;
+    QueueHandle_t           fsk_byte_q;
+    volatile bool           audio_seq_done;
+    bool                    wifi_ready;
+    i2c_master_bus_handle_t i2c_bus;
+    i2c_master_dev_handle_t dip_dev;
+    bool                    dip_present;
 } esp32_modem_hw_t;
 
 static esp32_modem_hw_t g_hw;
@@ -151,6 +155,62 @@ static void hal_serial_tx(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
     uart_write_bytes(RS232_UART_NUM, (const char *)data, len);
+}
+
+static void hal_set_dte_baud(void *ctx, uint32_t new_baud)
+{
+    (void)ctx;
+    if (!modem_is_valid_dte_baud(new_baud)) {
+        return;
+    }
+    (void)uart_wait_tx_done(RS232_UART_NUM, pdMS_TO_TICKS(100));
+    (void)uart_set_baudrate(RS232_UART_NUM, new_baud);
+}
+
+static void hw_i2c_dip_init(esp32_modem_hw_t *hw)
+{
+    i2c_master_bus_config_t bus_cfg = {
+        .i2c_port          = I2C_NUM_0,
+        .sda_io_num        = MODEM_PIN_I2C_SDA,
+        .scl_io_num        = MODEM_PIN_I2C_SCL,
+        .clk_source        = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    if (i2c_new_master_bus(&bus_cfg, &hw->i2c_bus) != ESP_OK) {
+        return;
+    }
+    /* Under QEMU esp32s3, I2C0 peripheral TX FIFO state machine is unemulated */
+    if (is_running_in_qemu()) {
+        return;
+    }
+    if (i2c_master_probe(hw->i2c_bus, MODEM_DIP_PCF8574_ADDR, 25) == ESP_OK) {
+        i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address  = MODEM_DIP_PCF8574_ADDR,
+            .scl_speed_hz    = 100000,
+        };
+        if (i2c_master_bus_add_device(hw->i2c_bus, &dev_cfg, &hw->dip_dev) == ESP_OK) {
+            hw->dip_present = true;
+            ESP_LOGI(TAG, "PCF8574 8-position DIP switch bank detected at I2C 0x%02X",
+                     MODEM_DIP_PCF8574_ADDR);
+        }
+    }
+}
+
+static bool hal_read_dip_switches(void *ctx, uint8_t *sw_mask_out)
+{
+    esp32_modem_hw_t *hw = (esp32_modem_hw_t *)ctx;
+    if (!hw || !hw->dip_present || !hw->dip_dev || !sw_mask_out) {
+        return false;
+    }
+    uint8_t raw = 0xFF;
+    if (i2c_master_receive(hw->dip_dev, &raw, 1, 25) != ESP_OK) {
+        return false;
+    }
+    /* PCF8574 switches pull inputs to GND when closed (ON); invert so bit=1 means ON */
+    *sw_mask_out = (uint8_t)(~raw);
+    return true;
 }
 
 static void hal_audio_cmd(void *ctx, const audio_cmd_t *cmd)
@@ -270,6 +330,9 @@ static void wifi_event_handler(void *arg,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         hw->session.wifi_connected = false;
         hw->session.wifi_ip_str[0] = '\0';
+        if (hw->wifi_ready && hw->session.at.wifi_ssid[0] != '\0') {
+            (void)esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
         snprintf(hw->session.wifi_ip_str, sizeof(hw->session.wifi_ip_str),
@@ -451,13 +514,15 @@ void app_main(void)
     g_hw.fsk_byte_q  = xQueueCreate(MODEM_DSP_FSK_FIFO_SIZE, sizeof(fsk_byte_msg_t));
 
     modem_session_hal_t hal = {
-        .serial_tx      = hal_serial_tx,
-        .audio_cmd      = hal_audio_cmd,
-        .fsk_push_byte  = hal_fsk_push_byte,
-        .save_profile   = hal_save_profile,
-        .load_profile   = hal_load_profile,
-        .save_phonebook = hal_save_phonebook,
-        .wifi_connect   = hal_wifi_connect
+        .serial_tx         = hal_serial_tx,
+        .audio_cmd         = hal_audio_cmd,
+        .fsk_push_byte     = hal_fsk_push_byte,
+        .save_profile      = hal_save_profile,
+        .load_profile      = hal_load_profile,
+        .save_phonebook    = hal_save_phonebook,
+        .wifi_connect      = hal_wifi_connect,
+        .set_dte_baud      = hal_set_dte_baud,
+        .read_dip_switches = hal_read_dip_switches
     };
     modem_session_init(&g_hw.session, &hal, &g_hw);
     if (hal_load_profile(&g_hw, 0, &g_hw.session.at.stored[0])) {
@@ -465,6 +530,12 @@ void app_main(void)
     }
     (void)hal_load_profile(&g_hw, 1, &g_hw.session.at.stored[1]);
     hal_load_all_phonebook(&g_hw.session.at);
+
+    hw_i2c_dip_init(&g_hw);
+    uint8_t dip_mask = 0;
+    if (hal_read_dip_switches(&g_hw, &dip_mask)) {
+        modem_apply_dip_switches(&g_hw.session.at.active, dip_mask);
+    }
 
     hw_wifi_init(&g_hw);
     if (hal_load_wifi_creds(&g_hw.session.at) && g_hw.wifi_ready) {

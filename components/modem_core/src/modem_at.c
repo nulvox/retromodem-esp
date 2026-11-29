@@ -1,4 +1,5 @@
 #include "modem_at.h"
+#include "modem_pins.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,70 @@ static int ascii_strncasecmp(const char *a, const char *b, size_t n)
         }
     }
     return 0;
+}
+
+bool modem_is_valid_dte_baud(uint32_t baud)
+{
+    switch (baud) {
+    case 300:
+    case 1200:
+    case 2400:
+    case 4800:
+    case 9600:
+    case 19200:
+    case 38400:
+    case 57600:
+    case 115200:
+    case 230400:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void modem_apply_dip_switches(modem_profile_t *prof, uint8_t sw_mask)
+{
+    if (!prof) {
+        return;
+    }
+    /* SW1: DTR behavior (ON = AT&D2 normal, OFF = AT&D0 ignore DTR) */
+    prof->dtr_mode     = (sw_mask & MODEM_DIP_SW1_DTR_NORMAL)  ? 2 : 0;
+    /* SW2: Result codes (ON = ATV1 verbose, OFF = ATV0 numeric) */
+    prof->verbose_mode = (sw_mask & MODEM_DIP_SW2_VERBOSE)     ? true : false;
+    /* SW3: Display result codes (ON = ATQ0 enabled, OFF = ATQ1 quiet) */
+    prof->quiet_mode   = (sw_mask & MODEM_DIP_SW3_ENABLE_RES)  ? false : true;
+    /* SW4: Command mode echo (ON = ATE1 echo, OFF = ATE0 no echo) */
+    prof->echo_enabled = (sw_mask & MODEM_DIP_SW4_ECHO)        ? true : false;
+    /* SW5: Auto-Answer (ON = ATS0=1, OFF = ATS0=0) */
+    prof->sregs[SREG_AUTO_ANSWER_RINGS] =
+                         (sw_mask & MODEM_DIP_SW5_AUTO_ANSWER) ? 1 : 0;
+    /* SW6: Carrier Detect (ON = AT&C1 normal, OFF = AT&C0 forced ON) */
+    prof->dcd_mode     = (sw_mask & MODEM_DIP_SW6_DCD_NORMAL)  ? 1 : 0;
+    /* SW7: Telnet vs Raw TCP (ON = AT$NET=1, OFF = AT$NET=0) */
+    prof->telnet_mode  = (sw_mask & MODEM_DIP_SW7_TELNET_MODE) ? true : false;
+    /* SW8: Era Speed Quick-Select (ON = Keep profile default, OFF = Force 2400 bps V.22bis) */
+    if ((sw_mask & MODEM_DIP_SW8_PROFILE_SPEED) == 0) {
+        prof->sregs[SREG_LINE_SPEED_CODE] = 5;
+    }
+}
+
+size_t modem_format_legacy_pnp_id(char *out_buf, size_t buf_max)
+{
+    /*
+     * Microsoft / Hayes Legacy Plug-and-Play External COM Device Specification (1995):
+     *   '(' + 0x01 (Rev 1.00) + "USR0034" (EISA ID) + "\MODEM" + "\PNP0501" +
+     *   "\USRobotics Courier V.Everything" + 2-hex-digit checksum + ')'
+     */
+    static const char body[] = "(1USR0034\\MODEM\\PNP0501\\USRobotics Courier V.Everything";
+    if (!out_buf || buf_max < sizeof(body) + 4) {
+        return 0;
+    }
+    uint8_t sum = 0;
+    for (size_t i = 0; i < sizeof(body) - 1; i++) {
+        sum = (uint8_t)(sum + (uint8_t)body[i]);
+    }
+    int n = snprintf(out_buf, buf_max, "%s%02X)\r\n", body, (unsigned)sum);
+    return (n > 0) ? (size_t)n : 0;
 }
 
 void modem_profile_load_factory(modem_profile_t *prof)
@@ -34,6 +99,8 @@ void modem_profile_load_factory(modem_profile_t *prof)
     prof->flow_control     = MODEM_FLOW_RTSCTS; /* AT&K3 */
     prof->telnet_mode      = true;              /* AT$NET=1 */
     prof->eu_call_progress = false;
+    prof->auto_baud        = false;             /* AT$ABAUD=0 */
+    prof->pnp_enabled      = true;              /* AT$PNP=1 */
     prof->listen_port      = 23;
     prof->dte_baud         = 115200;
 
@@ -267,7 +334,7 @@ static void dump_active_configuration(modem_at_t *at)
     at_tx_crlf(at);
 
     snprintf(line, sizeof(line),
-             "E%u Q%u V%u X%u L%u M%u &C%u &D%u &K%u &S%u $NET=%u $LISTEN=%u",
+             "E%u Q%u V%u X%u L%u M%u &C%u &D%u &K%u &S%u $NET=%u $LISTEN=%u $BAUD=%u",
              at->active.echo_enabled ? 1u : 0u,
              at->active.quiet_mode ? 1u : 0u,
              at->active.verbose_mode ? 1u : 0u,
@@ -279,7 +346,8 @@ static void dump_active_configuration(modem_at_t *at)
              (unsigned)at->active.flow_control,
              (unsigned)at->active.dsr_mode,
              at->active.telnet_mode ? 1u : 0u,
-             (unsigned)at->active.listen_port);
+             (unsigned)at->active.listen_port,
+             (unsigned)at->active.dte_baud);
     at_tx_str(at, line);
     at_tx_crlf(at);
 
@@ -338,6 +406,8 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
     }
 
     modem_result_t final_res = MODEM_RES_OK;
+    bool baud_change_pending = false;
+    uint32_t pending_dte_baud = 0;
 
     while (*p != '\0') {
         while (*p == ' ' || *p == '\t') {
@@ -577,6 +647,14 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                 !at->cb.on_load_profile(at->user_ctx, (uint8_t)val, &at->active)) {
                 at->active = at->stored[val];
             }
+            if (at->cb.on_read_dip_switches) {
+                uint8_t sw_mask = 0;
+                if (at->cb.on_read_dip_switches(at->user_ctx, &sw_mask)) {
+                    modem_apply_dip_switches(&at->active, sw_mask);
+                }
+            }
+            baud_change_pending = true;
+            pending_dte_baud = at->active.dte_baud;
             at->state = MODEM_STATE_COMMAND;
             break;
 
@@ -604,6 +682,14 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
             case 'F': /* AT&F / AT&F0 */
                 (void)parse_uint(&p, 0, &had_digits);
                 modem_profile_load_factory(&at->active);
+                if (at->cb.on_read_dip_switches) {
+                    uint8_t sw_mask = 0;
+                    if (at->cb.on_read_dip_switches(at->user_ctx, &sw_mask)) {
+                        modem_apply_dip_switches(&at->active, sw_mask);
+                    }
+                }
+                baud_change_pending = true;
+                pending_dte_baud = at->active.dte_baud;
                 break;
 
             case 'K': /* AT&K0, AT&K3, AT&K4 */
@@ -727,6 +813,33 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                     return MODEM_RES_ERROR;
                 }
                 p += strlen(p);
+            } else if (ascii_strncasecmp(p, "FCLASS=?", 8) == 0) {
+                p += 8;
+                at_tx_crlf(at);
+                at_tx_str(at, "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "FCLASS?", 7) == 0) {
+                p += 7;
+                at_tx_crlf(at);
+                at_tx_str(at, "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "FCLASS=", 7) == 0) {
+                p += 7;
+                val = parse_uint(&p, 99, &had_digits);
+                if (!had_digits || val != 0) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+            } else if (ascii_strncasecmp(p, "GCI?", 4) == 0) {
+                p += 4;
+                at_tx_crlf(at);
+                at_tx_str(at, "+GCI: B5");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "GCI=?", 5) == 0) {
+                p += 5;
+                at_tx_crlf(at);
+                at_tx_str(at, "+GCI: (B5)");
+                at_tx_crlf(at);
             } else {
                 modem_at_emit_result(at, MODEM_RES_ERROR, 0);
                 return MODEM_RES_ERROR;
@@ -734,7 +847,32 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
             break;
         }
 
-        case '$': { /* RetroModem Dollar Commands: AT$NET=0|1, AT$LISTEN=<port> */
+        case '#': { /* Rockwell / USRobotics Voice & Class Query Stubs (AT#CLS) */
+            if (ascii_strncasecmp(p, "CLS=?", 5) == 0) {
+                p += 5;
+                at_tx_crlf(at);
+                at_tx_str(at, "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "CLS?", 4) == 0) {
+                p += 4;
+                at_tx_crlf(at);
+                at_tx_str(at, "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "CLS=", 4) == 0) {
+                p += 4;
+                val = parse_uint(&p, 99, &had_digits);
+                if (!had_digits || val != 0) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+            } else {
+                modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                return MODEM_RES_ERROR;
+            }
+            break;
+        }
+
+        case '$': { /* RetroModem Dollar Commands: AT$NET, AT$LISTEN, AT$BAUD, AT$ABAUD, AT$PNP */
             if (ascii_strncasecmp(p, "NET=", 4) == 0) {
                 p += 4;
                 val = parse_uint(&p, 1, &had_digits);
@@ -751,6 +889,49 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
                     return MODEM_RES_ERROR;
                 }
                 at->active.listen_port = (uint16_t)val;
+            } else if (ascii_strncasecmp(p, "BAUD?", 5) == 0) {
+                p += 5;
+                char bbuf[24];
+                at_tx_crlf(at);
+                snprintf(bbuf, sizeof(bbuf), "%u", (unsigned)at->active.dte_baud);
+                at_tx_str(at, bbuf);
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "BAUD=", 5) == 0) {
+                p += 5;
+                val = parse_uint(&p, 0, &had_digits);
+                if (!had_digits || !modem_is_valid_dte_baud(val)) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+                at->active.dte_baud = val;
+                baud_change_pending = true;
+                pending_dte_baud = val;
+            } else if (ascii_strncasecmp(p, "ABAUD?", 6) == 0) {
+                p += 6;
+                at_tx_crlf(at);
+                at_tx_str(at, at->active.auto_baud ? "1" : "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "ABAUD=", 6) == 0) {
+                p += 6;
+                val = parse_uint(&p, 0, &had_digits);
+                if (!had_digits || val > 1) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+                at->active.auto_baud = (val == 1);
+            } else if (ascii_strncasecmp(p, "PNP?", 4) == 0) {
+                p += 4;
+                at_tx_crlf(at);
+                at_tx_str(at, at->active.pnp_enabled ? "1" : "0");
+                at_tx_crlf(at);
+            } else if (ascii_strncasecmp(p, "PNP=", 4) == 0) {
+                p += 4;
+                val = parse_uint(&p, 0, &had_digits);
+                if (!had_digits || val > 1) {
+                    modem_at_emit_result(at, MODEM_RES_ERROR, 0);
+                    return MODEM_RES_ERROR;
+                }
+                at->active.pnp_enabled = (val == 1);
             } else {
                 modem_at_emit_result(at, MODEM_RES_ERROR, 0);
                 return MODEM_RES_ERROR;
@@ -765,6 +946,9 @@ modem_result_t modem_at_execute_line(modem_at_t *at, const char *line)
     }
 
     modem_at_emit_result(at, final_res, 0);
+    if (baud_change_pending && at->cb.on_set_dte_baud) {
+        at->cb.on_set_dte_baud(at->user_ctx, pending_dte_baud);
+    }
     return final_res;
 }
 
