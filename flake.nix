@@ -169,14 +169,37 @@
               echo "==> Done! Your ESP32-S3 Retro Modem is flashed and ready."
             '';
           };
+          # Deterministic 3D-printable OpenSCAD enclosure STLs & ground-truth mechanical verification
+          enclosure-stls = pkgs.stdenv.mkDerivation {
+            pname = "retromodem-enclosure-stls";
+            version = "0.1.0";
+            src = ./.;
+
+            nativeBuildInputs = [
+              pkgs.openscad
+              pkgs.python3
+            ];
+
+            buildPhase = ''
+              runHook preBuild
+              mkdir -p $out/share/retromodem/enclosure
+              OUT_DIR="$out/share/retromodem/enclosure" python3 scripts/verify-enclosure.py
+              cp hardware/enclosure/*.scad $out/share/retromodem/enclosure/
+              cp hardware/enclosure/bom_devkit_jumpers.csv $out/share/retromodem/enclosure/
+              runHook postBuild
+            '';
+
+            dontInstall = true;
+          };
         in
         {
           default = host-tools;
-          inherit host-tools firmware-builder firmware-flasher qemu-tester;
+          inherit host-tools firmware-builder firmware-flasher qemu-tester enclosure-stls;
         });
 
       checks = forAllSystems (system: {
         unit-tests = self.packages.${system}.host-tools;
+        enclosure-verify = self.packages.${system}.enclosure-stls;
       });
 
       apps = forAllSystems (system: {
@@ -218,6 +241,7 @@
               pkgs.pkg-config
               pkgs.picocom
               pkgs.python3
+              pkgs.openscad
             ];
             shellHook = ''
               echo "ESP32-S3 Retro Modem Dev Shell (ESP-IDF ready)"
@@ -241,6 +265,8 @@
               pkgs.libtiff
               pkgs.mbedtls
               pkgs.pkg-config
+              pkgs.python3
+              pkgs.openscad
             ];
           };
         });

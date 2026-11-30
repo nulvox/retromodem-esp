@@ -38,17 +38,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install SpanDSP telecom reference & Mbed TLS libraries
+      - name: Install SpanDSP telecom reference, Mbed TLS & OpenSCAD
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libspandsp-dev libmbedtls-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libspandsp-dev libmbedtls-dev pkg-config openscad
 
-      - name: Run unit tests, ASan/UBSan checks, coverage gate (>=95%) & WAV synthesis
+      - name: Run unit tests, ASan/UBSan checks, coverage gate (>=95%), WAV synthesis & OpenSCAD enclosure verification
         run: |
           make test
           make test-sanitize
           make coverage
           make wav
+          make enclosure
 
   qemu-emulation:
     name: ESP32-S3 Firmware Build & QEMU Full-Image Emulation
