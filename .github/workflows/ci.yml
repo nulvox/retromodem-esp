@@ -50,6 +50,16 @@ jobs:
           make coverage
           make wav
           make enclosure
+          cp -f hardware/enclosure/bom_devkit_jumpers.csv dist/enclosure/
+
+      - name: Upload 3D enclosure STLs, BoM & PNG renders
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retromodem-enclosure-stls
+          path: |
+            dist/enclosure/*.stl
+            dist/enclosure/bom_devkit_jumpers.csv
+            dist/enclosure/renders/*.png
 
   qemu-emulation:
     name: ESP32-S3 Firmware Build & QEMU Full-Image Emulation
