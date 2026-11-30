@@ -409,6 +409,9 @@ def render_openscad_pngs(out_dir: Path) -> None:
         ),
     ]
 
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    use_xvfb = not has_display and bool(shutil.which("xvfb-run"))
+
     for filename, scad_path, extra_args in views:
         png_path = renders_dir / filename
         cmd = [
@@ -423,6 +426,8 @@ def render_openscad_pngs(out_dir: Path) -> None:
             str(png_path),
             str(scad_path),
         ]
+        if use_xvfb:
+            cmd = ["xvfb-run", "-a", *cmd]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0 or not png_path.exists() or png_path.stat().st_size == 0:
             raise AssertionError(
