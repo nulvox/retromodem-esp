@@ -120,9 +120,11 @@ Parametric OpenSCAD source files for the **DevKit + Breakout Carrier Sled (Jumpe
 - [`hardware/enclosure/dip_blanking_plug.scad`](../hardware/enclosure/dip_blanking_plug.scad) — Snap-in rear blanking cover when the optional 8-position DIP switch is omitted.
 - [`hardware/enclosure/assembly_devkit.scad`](../hardware/enclosure/assembly_devkit.scad) — Full assembled (or exploded via `-D explode=25`) multi-part fitment model.
 
-### Building & Verifying the STLs
+### Downloading or Building the STLs
 
-Run either Make or Nix to compile all four printable STL meshes into `dist/enclosure/` and run the automated ground-truth dimensional, 2-manifold, and 3D boolean collision checks (`scripts/verify-enclosure.py`):
+Pre-rendered, verified `.stl` files (`top_shell.stl`, `front_bezel.stl`, `devkit_carrier_sled.stl`, `dip_blanking_plug.stl`), `bom_devkit_jumpers.csv`, and PNG preview renders (`enclosure_renders.tar.gz`) are automatically built and attached to every [GitHub Release](https://github.com/nulvox/retromodem-esp/releases) (and uploaded as downloadable CI build artifacts on every commit).
+
+To compile all four printable STL meshes locally into `dist/enclosure/` and run the automated ground-truth dimensional, 2-manifold, and 3D boolean collision checks (`scripts/verify-enclosure.py`):
 
 ```bash
 make enclosure

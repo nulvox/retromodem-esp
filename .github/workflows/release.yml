@@ -37,17 +37,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install SpanDSP telecom reference & Mbed TLS libraries
+      - name: Install SpanDSP telecom reference, Mbed TLS & OpenSCAD
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libspandsp-dev libmbedtls-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libspandsp-dev libmbedtls-dev pkg-config openscad xvfb xauth
 
-      - name: Run unit tests & verify 24 kHz DSP WAV synthesis
+      - name: Run unit tests, verify 24 kHz DSP WAV synthesis & render verified 3D enclosure STLs
         run: |
           make test
           make test-sanitize
           make coverage
           make wav
+          make enclosure
+          cp -f hardware/enclosure/bom_devkit_jumpers.csv dist/enclosure/
+          ls -lh dist/enclosure/ dist/enclosure/renders/
+
+      - name: Upload 3D enclosure STLs, BoM & PNG renders
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retromodem-enclosure-stls
+          path: |
+            dist/enclosure/*.stl
+            dist/enclosure/bom_devkit_jumpers.csv
+            dist/enclosure/renders/*.png
 
   build-firmware:
     name: Build ESP32-S3 Firmware
@@ -106,11 +118,23 @@ jobs:
           name: retromodem-esp32s3-firmware
           path: dist
 
+      - name: Download 3D enclosure STL & BoM artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: retromodem-enclosure-stls
+          path: dist/enclosure
+
       - name: Publish GitHub Release via gh CLI
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          find dist/enclosure -name '*.stl' -exec cp -f {} dist/ \;
+          find dist/enclosure -name 'bom_devkit_jumpers.csv' -exec cp -f {} dist/ \;
+          mkdir -p /tmp/enclosure_renders
+          find dist/enclosure -name '*.png' -exec cp -f {} /tmp/enclosure_renders/ \;
+          tar -C /tmp/enclosure_renders -czf dist/enclosure_renders.tar.gz .
+          (cd dist && sha256sum *.bin *.elf *.wav *.stl bom_devkit_jumpers.csv enclosure_renders.tar.gz > SHA256SUMS.txt)
           cat << 'EOF' > /tmp/release-notes.md
           ### Quick Flash Instructions
 
@@ -128,6 +152,17 @@ jobs:
 
           #### Option C: Flash in your Web Browser
           Open [ESP Web Tool / ESPConnect](https://esp.huhn.me/) in Chrome or Edge, connect to your ESP32-S3, and flash `retromodem_esp_merged.bin` at offset **`0x0`**.
+
+          ---
+
+          ### 3D-Printable Desktop Enclosure STLs & BoM (DevKit + Jumpers Build)
+
+          Ready-to-slice 3D-printable STL meshes and the Bill of Materials for the **No-PCB DevKit + Breakouts + Jumpers** build are attached directly to this release:
+          - **`top_shell.stl`** — Low-profile vintage desktop top shell (`128 × 108 × 32 mm`) with cooling louvers, 40mm speaker acoustic baffle ring, and rear DB9 / USB-C / KCD11 power switch / DIP switch cutouts.
+          - **`front_bezel.stl`** — Front panel bezel with 9× 3mm LED light-pipe bores (`PWR`, `WIFI`, `AA`, `OH`, `SD`, `RD`, `TR`, `CS`, `CD`), rear split friction-fit LED retention collars, and 0.96" I2C OLED viewport + M2 bosses.
+          - **`devkit_carrier_sled.stl`** — Internal `100 × 80 mm` carrier sled with dedicated cradles for the `ESP32-S3-DevKitC-1`, `MAX98357A` I2S amp breakout, and RS-232 transceiver breakout.
+          - **`dip_blanking_plug.stl`** — Snap-in rear blanking cover when the optional 8-position DIP switch is omitted.
+          - **`bom_devkit_jumpers.csv`** — Complete Bill of Materials for the DevKit + Jumpers build (see `docs/hardware.md` for step-by-step assembly instructions).
           EOF
           gh release create "${TAG_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -143,4 +178,10 @@ jobs:
             dist/handshake_v32bis.wav \
             dist/handshake_v22bis.wav \
             dist/handshake_bell103.wav \
+            dist/top_shell.stl \
+            dist/front_bezel.stl \
+            dist/devkit_carrier_sled.stl \
+            dist/dip_blanking_plug.stl \
+            dist/bom_devkit_jumpers.csv \
+            dist/enclosure_renders.tar.gz \
             dist/SHA256SUMS.txt
