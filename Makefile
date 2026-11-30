@@ -61,7 +61,7 @@ MBEDTLS_LIBS := $(shell \
 		fi; \
 	fi)
 
-.PHONY: all test test-sanitize coverage wav firmware flash qemu-test nix-test nix-firmware nix-flash nix-qemu-test container-build container-flash clean
+.PHONY: all test test-sanitize coverage wav enclosure enclosure-verify firmware flash qemu-test nix-test nix-enclosure nix-firmware nix-flash nix-qemu-test container-build container-flash clean
 
 all: test
 
@@ -104,9 +104,25 @@ firmware: test
 qemu-test:
 	OUT_DIR="$(OUT_DIR)" ./scripts/test-qemu.sh
 
+# Render 3D-printable OpenSCAD enclosure STLs (DevKit + Jumpers build) & run ground-truth mechanical verification
+enclosure: enclosure-verify
+
+enclosure-verify:
+	@if command -v openscad >/dev/null 2>&1; then \
+		OUT_DIR="$(OUT_DIR)/enclosure" python3 ./scripts/verify-enclosure.py; \
+	elif command -v nix-shell >/dev/null 2>&1; then \
+		nix-shell -p openscad python3 --run "OUT_DIR='$(OUT_DIR)/enclosure' python3 ./scripts/verify-enclosure.py"; \
+	else \
+		echo "Error: OpenSCAD not found in PATH and nix-shell unavailable." >&2; \
+		exit 1; \
+	fi
+
 # Reproducible Nix Flake builds & flashing (no manual toolchain install needed)
 nix-test:
 	nix build .#host-tools
+
+nix-enclosure:
+	nix build .#enclosure-stls
 
 nix-firmware:
 	OUT_DIR="$(OUT_DIR)" nix run .#build-firmware
